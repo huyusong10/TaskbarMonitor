@@ -1,0 +1,129 @@
+using System.IO;
+using System.Text.Json;
+using TaskbarMonitor.Infrastructure;
+
+namespace TaskbarMonitor.Models;
+
+/// <summary>
+/// 应用程序持久化配置，默认保存在 %LocalAppData%\TaskbarMonitor\config.json
+/// </summary>
+public sealed class AppConfig
+{
+    public const int MinRefreshIntervalMs = 500;
+    public const int MaxRefreshIntervalMs = 10000;
+    public const int MinTempThresholdC = 50;
+    public const int MaxTempThresholdC = 110;
+
+    public bool ShowCpu { get; set; } = true;
+
+    /// <summary>
+    /// 按 GPU 稳定标识记录用户隐藏的显卡；默认检测到的物理 GPU 全部显示
+    /// </summary>
+    public HashSet<string> HiddenGpuIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 采样刷新间隔（毫秒），默认 1000ms，避免高频轮询阻止 CPU 进入节能状态
+    /// </summary>
+    public int RefreshIntervalMs { get; set; } = 1000;
+
+    /// <summary>
+    /// 温度高亮预警阈值（摄氏度）
+    /// </summary>
+    public int HighTempThresholdC { get; set; } = 80;
+
+    /// <summary>
+    /// 全屏应用运行时自动隐藏任务栏常驻条
+    /// </summary>
+    public bool HideOnFullscreen { get; set; } = true;
+
+    /// <summary>
+    /// 目标显示器的设备名（如 \\.\DISPLAY1）；为空表示跟随主显示器
+    /// </summary>
+    public string? TargetMonitorDeviceName { get; set; }
+
+    /// <summary>
+    /// 相对任务栏左下角的水平偏移量（逻辑像素 DIP）
+    /// </summary>
+    public double HorizontalOffsetDip { get; set; } = 8;
+
+    /// <summary>
+    /// 锁定位置防止误拖拽
+    /// </summary>
+    public bool LockPosition { get; set; } = true;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true
+    };
+
+    public static string DefaultConfigFilePath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "TaskbarMonitor",
+        "config.json");
+
+    public static AppConfig Load(string? filePath = null)
+    {
+        string path = filePath ?? DefaultConfigFilePath;
+        try
+        {
+            if (File.Exists(path))
+            {
+                string json = File.ReadAllText(path);
+                var cfg = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+                if (cfg is not null)
+                {
+                    cfg.Normalize();
+                    return cfg;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"读取配置文件失败，已回退默认配置: {path}", ex);
+        }
+
+        return new AppConfig();
+    }
+
+    public void Normalize()
+    {
+        RefreshIntervalMs = RefreshIntervalMs is < MinRefreshIntervalMs or > MaxRefreshIntervalMs
+            ? 1000
+            : RefreshIntervalMs;
+        HighTempThresholdC = HighTempThresholdC is < MinTempThresholdC or > MaxTempThresholdC
+            ? 80
+            : HighTempThresholdC;
+        if (double.IsNaN(HorizontalOffsetDip) || double.IsInfinity(HorizontalOffsetDip) || HorizontalOffsetDip < 0)
+        {
+            HorizontalOffsetDip = 8;
+        }
+
+        HiddenGpuIds = HiddenGpuIds is null
+            ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(HiddenGpuIds, StringComparer.OrdinalIgnoreCase);
+    }
+
+    public void Save(string? filePath = null)
+    {
+        string path = filePath ?? DefaultConfigFilePath;
+        try
+        {
+            Normalize();
+            string? dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
+            // 先写临时文件再原子替换，防止异常断电导致配置截断损坏
+            string tempPath = path + ".tmp";
+            string json = JsonSerializer.Serialize(this, JsonOptions);
+            File.WriteAllText(tempPath, json);
+            File.Move(tempPath, path, overwrite: true);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"保存配置文件失败: {path}", ex);
+        }
+    }
+}

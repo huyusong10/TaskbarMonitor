@@ -1,0 +1,25 @@
+# .NET 编译与测试产物
+bin/
+obj/
+TestResults/
+*.trx
+*.coverage
+
+# 发布输出目录
+publish/
+dist/
+artifacts/
+
+# IDE 与编辑器临时文件
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# 日志与系统杂项
+*.log
+Thumbs.db
+desktop.ini

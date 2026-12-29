@@ -1,0 +1,83 @@
+using System.IO;
+using TaskbarMonitor.Models;
+using Xunit;
+
+namespace TaskbarMonitor.Tests;
+
+public sealed class AppConfigTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public AppConfigTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"TaskbarMonitor_Tests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    [Fact]
+    public void SaveAndLoad_RoundTripsAllSettings()
+    {
+        string path = Path.Combine(_tempDir, "config.json");
+        var original = new AppConfig
+        {
+            ShowCpu = false,
+            RefreshIntervalMs = 2000,
+            HighTempThresholdC = 85,
+            HideOnFullscreen = false,
+            TargetMonitorDeviceName = @"\\.\DISPLAY2",
+            HorizontalOffsetDip = 24,
+            LockPosition = false,
+            HiddenGpuIds = ["gpu:intel:0"]
+        };
+
+        original.Save(path);
+        var loaded = AppConfig.Load(path);
+
+        Assert.False(loaded.ShowCpu);
+        Assert.Equal(2000, loaded.RefreshIntervalMs);
+        Assert.Equal(85, loaded.HighTempThresholdC);
+        Assert.False(loaded.HideOnFullscreen);
+        Assert.Equal(@"\\.\DISPLAY2", loaded.TargetMonitorDeviceName);
+        Assert.Equal(24, loaded.HorizontalOffsetDip);
+        Assert.False(loaded.LockPosition);
+        // 验证隐藏 GPU 集合保持大小写不敏感匹配
+        Assert.Contains("GPU:INTEL:0", loaded.HiddenGpuIds);
+    }
+
+    [Fact]
+    public void Load_NormalizesOutOfRangeValues()
+    {
+        string path = Path.Combine(_tempDir, "invalid_values.json");
+        File.WriteAllText(path, """
+            {
+              "RefreshIntervalMs": 50,
+              "HighTempThresholdC": 300,
+              "HorizontalOffsetDip": -100
+            }
+            """);
+
+        var cfg = AppConfig.Load(path);
+
+        Assert.Equal(1000, cfg.RefreshIntervalMs);
+        Assert.Equal(80, cfg.HighTempThresholdC);
+        Assert.Equal(8, cfg.HorizontalOffsetDip);
+    }
+
+    [Fact]
+    public void Load_CorruptedJson_FallsBackToDefaults()
+    {
+        string path = Path.Combine(_tempDir, "corrupted.json");
+        File.WriteAllText(path, "{ not valid json");
+
+        var cfg = AppConfig.Load(path);
+
+        Assert.True(cfg.ShowCpu);
+        Assert.Equal(1000, cfg.RefreshIntervalMs);
+        Assert.Equal(80, cfg.HighTempThresholdC);
+    }
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_tempDir, recursive: true); } catch { }
+    }
+}

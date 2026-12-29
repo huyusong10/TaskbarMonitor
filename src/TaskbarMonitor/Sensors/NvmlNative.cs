@@ -1,0 +1,68 @@
+using System.Runtime.InteropServices;
+
+namespace TaskbarMonitor.Sensors;
+
+/// <summary>
+/// 直接调用随 NVIDIA 驱动安装的 nvml.dll，原生支持 RTX 40/50 系显卡且无需内核驱动
+/// </summary>
+internal static class NvmlNative
+{
+    private const string NvmlDll = "nvml.dll";
+
+    public const int NVML_SUCCESS = 0;
+    public const int NVML_TEMPERATURE_GPU = 0;
+    public const int NVML_CLOCK_GRAPHICS = 0;
+    public const int NVML_CLOCK_SM = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NvmlUtilization
+    {
+        public uint Gpu;
+        public uint Memory;
+    }
+
+    // 对应 nvml.h 中的 nvmlPciInfo_t（用于 nvmlDeviceGetPciInfo_v3）
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public struct NvmlPciInfo
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string BusIdLegacy;
+        public uint Domain;
+        public uint Bus;
+        public uint Device;
+        public uint PciDeviceId;
+        public uint PciSubSystemId;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string BusId;
+    }
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlInit_v2")]
+    public static extern int Init();
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlShutdown")]
+    public static extern int Shutdown();
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetCount_v2")]
+    public static extern int DeviceGetCount(out uint deviceCount);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetHandleByIndex_v2")]
+    public static extern int DeviceGetHandleByIndex(uint index, out IntPtr device);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetName")]
+    public static extern int DeviceGetName(IntPtr device, [Out] byte[] name, uint length);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetPciInfo_v3")]
+    public static extern int DeviceGetPciInfo(IntPtr device, out NvmlPciInfo pci);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetTemperature")]
+    public static extern int DeviceGetTemperature(IntPtr device, int sensorType, out uint temp);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetPowerUsage")]
+    public static extern int DeviceGetPowerUsage(IntPtr device, out uint powerMilliwatts);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetClockInfo")]
+    public static extern int DeviceGetClockInfo(IntPtr device, int clockType, out uint clockMHz);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetUtilizationRates")]
+    public static extern int DeviceGetUtilizationRates(IntPtr device, out NvmlUtilization utilization);
+}

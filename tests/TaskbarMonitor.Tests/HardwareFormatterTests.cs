@@ -1,0 +1,81 @@
+using TaskbarMonitor.Formatting;
+using Xunit;
+
+namespace TaskbarMonitor.Tests;
+
+public sealed class HardwareFormatterTests
+{
+    [Theory]
+    [InlineData("NVIDIA GeForce RTX 5060 Ti", "5060Ti")]
+    [InlineData("NVIDIA GeForce RTX 4050 Laptop GPU", "4050")]
+    [InlineData("NVIDIA GeForce RTX 4070 Ti SUPER", "4070TiS")]
+    [InlineData("NVIDIA GeForce RTX 4080 SUPER", "4080S")]
+    [InlineData("Intel(R) UHD Graphics 770", "UHD770")]
+    [InlineData("Intel(R) Arc(TM) Graphics", "Arc")]
+    [InlineData("Intel(R) Arc(TM) B580 Graphics", "ArcB580")]
+    [InlineData("Intel(R) Iris(R) Xe Graphics", "Iris")]
+    [InlineData("AMD Radeon RX 7900 XTX", "7900XTX")]
+    [InlineData("AMD Radeon(TM) Graphics", "Radeon")]
+    [InlineData("", "GPU")]
+    [InlineData(null, "GPU")]
+    public void ShortenGpuName_ReturnsCompactLabel(string? fullName, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.ShortenGpuName(fullName));
+    }
+
+    [Theory]
+    [InlineData(null, "--°C")]
+    [InlineData(float.NaN, "--°C")]
+    [InlineData(34.4f, "34°C")]
+    [InlineData(66.6f, "67°C")]
+    public void FormatTemperature_HandlesNormalAndMissing(float? input, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatTemperature(input));
+    }
+
+    [Theory]
+    [InlineData(null, 80, TemperatureAlertLevel.Normal)]
+    [InlineData(79.9f, 80, TemperatureAlertLevel.Normal)]
+    [InlineData(80.0f, 80, TemperatureAlertLevel.Warning)]
+    [InlineData(89.9f, 80, TemperatureAlertLevel.Warning)]
+    [InlineData(90.0f, 80, TemperatureAlertLevel.Danger)]
+    public void GetTemperatureAlertLevel_AppliesThresholds(float? temp, int threshold, TemperatureAlertLevel expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.GetTemperatureAlertLevel(temp, threshold));
+    }
+
+    [Theory]
+    [InlineData(null, "--W")]
+    [InlineData(-1f, "0W")]
+    [InlineData(0.02f, "0W")]
+    [InlineData(4.24f, "4.2W")]
+    [InlineData(9.94f, "9.9W")]
+    [InlineData(9.96f, "10W")]
+    [InlineData(107.4f, "107W")]
+    public void FormatPower_SwitchesPrecisionAtTenWatts(float? input, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatPower(input));
+    }
+
+    [Theory]
+    [InlineData(null, "--G")]
+    [InlineData(0f, "--G")]
+    [InlineData(10f, "--G")]
+    [InlineData(520f, "0.5G")]
+    [InlineData(1725f, "1.7G")]
+    [InlineData(5677.2f, "5.7G")]
+    public void FormatClock_FormatsInGigahertz(float? input, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatClock(input));
+    }
+
+    [Theory]
+    [InlineData(null, "--%")]
+    [InlineData(-5f, "0%")]
+    [InlineData(15.6f, "16%")]
+    [InlineData(120f, "100%")]
+    public void FormatLoad_ClampsToZeroThroughHundred(float? input, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatLoad(input));
+    }
+}
