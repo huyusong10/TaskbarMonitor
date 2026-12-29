@@ -19,6 +19,8 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
     private const uint PdhMoreData = 0x800007D2;
     private const uint PdhCstatusValidData = 0x00000000;
     private const uint PdhCstatusNewData = 0x00000001;
+    private const int MaxConsecutiveFailures = 3;
+    private const long ReinitCooldownMs = 30_000;
 
     private readonly object _lock = new();
     private IntPtr _queryHandle;
@@ -28,6 +30,9 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
     private bool _initialized;
     private bool _hasBaseline;
     private bool _disposed;
+    private int _consecutiveFailures;
+    private long _nextReinitTickMs;
+    private string? _lastLoggedFailure;
 
     private float? _cachedTotalUtility;
     private IReadOnlyList<CoreLoadSample> _cachedPerCoreLoads = [];
@@ -80,17 +85,15 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
                 uint rc = PdhOpenQueryW(IntPtr.Zero, IntPtr.Zero, out _queryHandle);
                 if (rc != 0 || _queryHandle == IntPtr.Zero)
                 {
-                    StatusNote = $"PDH 打开失败 (0x{rc:X})";
-                    AppLogger.Warn(StatusNote);
+                    RecordInitFailure($"PDH 打开失败 (0x{rc:X})");
                     return;
                 }
 
                 rc = PdhAddEnglishCounterW(_queryHandle, @"\Processor Information(*)\% Processor Utility", IntPtr.Zero, out _totalUtilCounter);
                 if (rc != 0 || _totalUtilCounter == IntPtr.Zero)
                 {
-                    StatusNote = $"PDH 订阅 Processor Utility 失败 (0x{rc:X})";
-                    AppLogger.Warn(StatusNote);
                     CloseQueryInternal();
+                    RecordInitFailure($"PDH 订阅 Processor Utility 失败 (0x{rc:X})");
                     return;
                 }
 
@@ -101,16 +104,42 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
                 }
 
                 _initialized = true;
+                _consecutiveFailures = 0;
+                _nextReinitTickMs = 0;
+                _lastLoggedFailure = null;
                 StatusNote = "PDH Processor Utility 就绪（任务管理器同源）";
                 AppLogger.Info(StatusNote);
             }
             catch (Exception ex)
             {
-                StatusNote = $"PDH 初始化异常：{ex.Message}";
-                AppLogger.Warn("PDH CPU 全核采集初始化失败，将回退墙钟 Idle 差分", ex);
                 CloseQueryInternal();
+                RecordInitFailure($"PDH 初始化异常：{ex.Message}", ex);
             }
         }
+    }
+
+    private void RecordInitFailure(string message, Exception? ex = null)
+    {
+        _nextReinitTickMs = Environment.TickCount64 + ReinitCooldownMs;
+        StatusNote = message;
+        if (!string.Equals(_lastLoggedFailure, message, StringComparison.Ordinal))
+        {
+            _lastLoggedFailure = message;
+            AppLogger.Warn(message, ex);
+        }
+    }
+
+    /// <summary>
+    /// 若初始化或运行期因系统休眠唤醒/性能计数器异常导致 PDH 失效，冷却结束后自动重建句柄自愈
+    /// </summary>
+    public void TryRecoverIfNeeded()
+    {
+        lock (_lock)
+        {
+            if (_disposed || _initialized) return;
+            if (Environment.TickCount64 < _nextReinitTickMs) return;
+        }
+        Initialize();
     }
 
     /// <summary>
@@ -124,16 +153,25 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
 
             try
             {
-                if (PdhCollectQueryData(_queryHandle) != 0) return;
+                if (PdhCollectQueryData(_queryHandle) != 0)
+                {
+                    RecordRuntimeFailure("PdhCollectQueryData 返回非零错误");
+                    return;
+                }
 
                 if (!_hasBaseline)
                 {
                     _hasBaseline = true;
+                    _consecutiveFailures = 0;
                     return;
                 }
 
                 var totalMap = ReadCounterArray(_totalUtilCounter);
-                if (totalMap.Count == 0) return;
+                if (totalMap.Count == 0)
+                {
+                    RecordRuntimeFailure("PDH 计数器实例为空");
+                    return;
+                }
 
                 var (totalPct, cores) = BuildCoreSamples(totalMap);
                 if (totalPct.HasValue)
@@ -144,12 +182,27 @@ internal sealed class PdhCpuUtilitySampler : IDisposable
                 {
                     _cachedPerCoreLoads = cores;
                 }
+                _consecutiveFailures = 0;
             }
             catch
             {
-                // 忽略偶发计数器读取异常，保留上一拍缓存值
+                RecordRuntimeFailure("PDH 采集异常");
             }
         }
+    }
+
+    private void RecordRuntimeFailure(string reason)
+    {
+        if (++_consecutiveFailures < MaxConsecutiveFailures) return;
+
+        // 连续失败达阈值时清空旧缓存并释放查询句柄，立刻交由 LHM/墙钟差分接管，防止界面永久冻结在故障前数值
+        CloseQueryInternal();
+        _cachedTotalUtility = null;
+        _cachedPerCoreLoads = [];
+        _consecutiveFailures = 0;
+        _nextReinitTickMs = Environment.TickCount64 + ReinitCooldownMs;
+        StatusNote = $"PDH 运行期失效（{reason}），已临时回退并等待自愈";
+        AppLogger.Warn(StatusNote);
     }
 
     public (float? TotalCpuLoadPercent, IReadOnlyList<CoreLoadSample> PerCoreLoads) GetCachedSnapshot()

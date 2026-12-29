@@ -22,6 +22,9 @@ internal sealed class SensorPipeClient : IDisposable
     private readonly Channel<SensorPipeCommand> _commandQueue = Channel.CreateUnbounded<SensorPipeCommand>(
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
+    private readonly object _fallbackLock = new();
+    private readonly List<Task> _localFollowupTasks = [];
+    private CancellationTokenSource? _localFollowupCts;
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
     private HardwareMonitorService? _localFallback;
@@ -54,7 +57,7 @@ internal sealed class SensorPipeClient : IDisposable
         _refreshIntervalMs = initialIntervalMs;
 
         // 1. 尝试连接已有（或由高权限父进程刚启动）的采集代理管道
-        int initialConnectTimeoutMs = spawnedByElevatedParent ? 4000 : 350;
+        int initialConnectTimeoutMs = spawnedByElevatedParent ? 10_000 : 350;
         bool connected = await TryConnectPipeAsync(initialConnectTimeoutMs, ct);
 
         // 2. 非高权限父进程拉起且尚未发现代理时，自动触发一次提权拉起 --sensor 代理
@@ -66,14 +69,28 @@ internal sealed class SensorPipeClient : IDisposable
                 using var agentProc = ProcessElevationHelper.LaunchElevatedSensorAgent(exePath, Environment.ProcessId);
                 if (agentProc is not null)
                 {
-                    connected = await TryConnectPipeAsync(6000, ct);
+                    connected = await TryConnectPipeAsync(8000, ct);
                 }
             }
         }
 
-        if (connected)
+        // 管道瞬断后先退避重连 2 次，避免采集代理尚在运行却误入永久本地降级模式
+        int reconnectAttempts = 0;
+        while (connected && !ct.IsCancellationRequested)
         {
             EnqueueCommand(new SensorPipeCommand("config", IntervalMs: _refreshIntervalMs));
+            DetailSectionKind currentScope;
+            string? currentDeviceId;
+            lock (_detailLock)
+            {
+                currentScope = _detailScope;
+                currentDeviceId = _detailDeviceId;
+            }
+            if (currentScope != DetailSectionKind.None)
+            {
+                EnqueueCommand(new SensorPipeCommand("detail", DetailOpen: true, DetailScope: currentScope, DetailDeviceId: currentDeviceId));
+            }
+
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var writerTask = RunCommandWriterLoopAsync(sessionCts.Token);
             try
@@ -84,10 +101,17 @@ internal sealed class SensorPipeClient : IDisposable
             {
                 sessionCts.Cancel();
                 try { await writerTask; } catch { }
+                ClosePipeResources();
             }
 
             if (ct.IsCancellationRequested) return;
+            if (++reconnectAttempts > 2) break;
+
+            await Task.Delay(300, ct);
+            connected = await TryConnectPipeAsync(2500, ct);
         }
+
+        if (ct.IsCancellationRequested) return;
 
         // 3. 优雅降级：用户拒绝 UAC 或代理不可用时，无缝切换本进程非管理员采集
         await RunLocalFallbackLoopAsync(ct);
@@ -176,12 +200,12 @@ internal sealed class SensorPipeClient : IDisposable
                         break;
 
                     case "diag":
-                        _pendingDiagTcs?.TrySetResult(msg.DiagnosticSummary ?? string.Empty);
+                        Interlocked.Exchange(ref _pendingDiagTcs, null)?.TrySetResult(msg.DiagnosticSummary ?? string.Empty);
                         break;
 
                     case "startup_result":
                         if (msg.StartupEnabled.HasValue) _isStartupEnabled = msg.StartupEnabled.Value;
-                        _pendingStartupTcs?.TrySetResult((msg.StartupOk == true, _isStartupEnabled, msg.StartupError ?? string.Empty));
+                        Interlocked.Exchange(ref _pendingStartupTcs, null)?.TrySetResult((msg.StartupOk == true, _isStartupEnabled, msg.StartupError ?? string.Empty));
                         break;
                 }
             }
@@ -192,13 +216,13 @@ internal sealed class SensorPipeClient : IDisposable
         }
         catch (IOException ex)
         {
-            AppLogger.Warn("与采集代理管道连接中断，切入本地降级采集", ex);
+            AppLogger.Warn("与采集代理管道连接中断，尝试重连或切入本地降级采集", ex);
         }
         finally
         {
             _isConnectedToAgent = false;
-            _pendingDiagTcs?.TrySetCanceled(ct);
-            _pendingStartupTcs?.TrySetCanceled(ct);
+            Interlocked.Exchange(ref _pendingDiagTcs, null)?.TrySetCanceled(ct);
+            Interlocked.Exchange(ref _pendingStartupTcs, null)?.TrySetCanceled(ct);
             CancelPendingAdHoc();
         }
     }
@@ -207,22 +231,74 @@ internal sealed class SensorPipeClient : IDisposable
     {
         AppLogger.Info("启用普通权限本地降级采集模式（无需管理员权限）");
         _isStartupEnabled = await Task.Run(StartupManager.IsEnabled, ct);
+        ct.ThrowIfCancellationRequested();
 
-        _localFallback = new HardwareMonitorService();
-        await Task.Run(() => _localFallback.Initialize(), ct);
-
-        while (!ct.IsCancellationRequested)
+        // 在局部变量完成硬件初始化，再受锁检查取消/释放态发布到字段，防止退出竞态泄漏 HardwareMonitorService
+        var localService = new HardwareMonitorService();
+        try
         {
-            DetailSectionKind scope;
-            string? deviceId;
-            lock (_detailLock)
+            await Task.Run(localService.Initialize, ct);
+        }
+        catch
+        {
+            localService.Dispose();
+            throw;
+        }
+
+        CancellationTokenSource followupRootCts;
+        lock (_fallbackLock)
+        {
+            if (_disposed || ct.IsCancellationRequested)
             {
-                scope = _detailScope;
-                deviceId = _detailDeviceId;
+                localService.Dispose();
+                return;
             }
-            var snap = await Task.Run(() => _localFallback.Collect(scope, deviceId, isAdHocRefresh: false), ct);
-            SnapshotReceived?.Invoke(snap);
-            _ = await _fallbackWakeup.WaitAsync(_refreshIntervalMs, ct);
+            _localFallback = localService;
+            followupRootCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _localFollowupCts = followupRootCts;
+        }
+
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                DetailSectionKind scope;
+                string? deviceId;
+                lock (_detailLock)
+                {
+                    scope = _detailScope;
+                    deviceId = _detailDeviceId;
+                }
+                var snap = await Task.Run(() => localService.Collect(scope, deviceId, isAdHocRefresh: false), ct);
+                SnapshotReceived?.Invoke(snap);
+                _ = await _fallbackWakeup.WaitAsync(_refreshIntervalMs, ct);
+            }
+        }
+        finally
+        {
+            Task[] followups;
+            lock (_fallbackLock)
+            {
+                try { followupRootCts.Cancel(); } catch { }
+                followups = [.. _localFollowupTasks];
+                _localFollowupTasks.Clear();
+                if (ReferenceEquals(_localFallback, localService))
+                {
+                    _localFallback = null;
+                }
+                if (ReferenceEquals(_localFollowupCts, followupRootCts))
+                {
+                    _localFollowupCts = null;
+                }
+            }
+
+            if (followups.Length > 0)
+            {
+                try { await Task.WhenAll(followups); } catch { }
+            }
+
+            followupRootCts.Dispose();
+            localService.Dispose();
         }
     }
 
@@ -262,7 +338,12 @@ internal sealed class SensorPipeClient : IDisposable
         }
         else if (scope != DetailSectionKind.Cpu)
         {
-            _localFallback?.ResetCpuProcessBaseline();
+            HardwareMonitorService? local;
+            lock (_fallbackLock)
+            {
+                local = _localFallback;
+            }
+            local?.ResetCpuProcessBaseline();
         }
     }
 
@@ -302,19 +383,27 @@ internal sealed class SensorPipeClient : IDisposable
             }
         }
 
-        if (_localFallback is not null)
+        HardwareMonitorService? local;
+        CancellationToken fallbackCt = CancellationToken.None;
+        lock (_fallbackLock)
         {
-            bool needCpuFollowup = scope == DetailSectionKind.Cpu && _localFallback.NeedsCpuProcessBaseline();
-            var snap = await Task.Run(() => _localFallback.Collect(scope, deviceId, isAdHocRefresh: true));
+            local = _localFallback;
+            if (_localFollowupCts is not null) fallbackCt = _localFollowupCts.Token;
+        }
+
+        if (local is not null && !fallbackCt.IsCancellationRequested)
+        {
+            bool needCpuFollowup = scope == DetailSectionKind.Cpu && local.NeedsCpuProcessBaseline();
+            var snap = await Task.Run(() => local.Collect(scope, deviceId, isAdHocRefresh: true));
             SnapshotReceived?.Invoke(snap);
 
-            if (needCpuFollowup)
+            if (needCpuFollowup && !fallbackCt.IsCancellationRequested)
             {
-                _ = Task.Run(async () =>
+                Task followupTask = Task.Run(async () =>
                 {
                     try
                     {
-                        await Task.Delay(160);
+                        await Task.Delay(160, fallbackCt);
                         DetailSectionKind curScope;
                         string? curDev;
                         lock (_detailLock)
@@ -322,17 +411,23 @@ internal sealed class SensorPipeClient : IDisposable
                             curScope = _detailScope;
                             curDev = _detailDeviceId;
                         }
-                        if (!_disposed && curScope == DetailSectionKind.Cpu && _localFallback is not null)
+                        if (!fallbackCt.IsCancellationRequested && curScope == DetailSectionKind.Cpu)
                         {
-                            var followup = _localFallback.Collect(DetailSectionKind.Cpu, curDev, isAdHocRefresh: true);
+                            var followup = local.Collect(DetailSectionKind.Cpu, curDev, isAdHocRefresh: true);
                             SnapshotReceived?.Invoke(followup);
                         }
                     }
                     catch
                     {
-                        // 退出或释放阶段静默忽略
+                        // 退出或取消阶段静默忽略
                     }
-                });
+                }, CancellationToken.None);
+
+                lock (_fallbackLock)
+                {
+                    _localFollowupTasks.RemoveAll(t => t.IsCompleted);
+                    _localFollowupTasks.Add(followupTask);
+                }
             }
 
             return snap;
@@ -374,7 +469,7 @@ internal sealed class SensorPipeClient : IDisposable
         if (_isConnectedToAgent)
         {
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pendingDiagTcs = tcs;
+            Interlocked.Exchange(ref _pendingDiagTcs, tcs)?.TrySetCanceled();
             EnqueueCommand(new SensorPipeCommand("diag"));
             using var timeout = new CancellationTokenSource(1500);
             try
@@ -388,9 +483,15 @@ internal sealed class SensorPipeClient : IDisposable
             }
         }
 
-        if (_localFallback is not null)
+        HardwareMonitorService? local;
+        lock (_fallbackLock)
         {
-            return $"运行模式：普通权限降级模式（未启用高权限采集代理，CPU 温功耗已降级）\n{_localFallback.GetDiagnosticSummary()}";
+            local = _localFallback;
+        }
+
+        if (local is not null)
+        {
+            return $"运行模式：普通权限降级模式（未启用高权限采集代理，CPU 温功耗已降级）\n{local.GetDiagnosticSummary()}";
         }
 
         return "正在初始化采集服务，请稍候重试。";
@@ -401,7 +502,7 @@ internal sealed class SensorPipeClient : IDisposable
         if (_isConnectedToAgent)
         {
             var tcs = new TaskCompletionSource<(bool, bool, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _pendingStartupTcs = tcs;
+            Interlocked.Exchange(ref _pendingStartupTcs, tcs)?.TrySetCanceled();
             EnqueueCommand(new SensorPipeCommand("startup", StartupEnable: enable));
             using var timeout = new CancellationTokenSource(6000);
             try
@@ -476,6 +577,30 @@ internal sealed class SensorPipeClient : IDisposable
         }
     }
 
+    private void ClosePipeResources()
+    {
+        bool acquired = false;
+        try
+        {
+            acquired = _writeLock.Wait(200);
+            _writer?.Dispose();
+            _writer = null;
+            _pipe?.Dispose();
+            _pipe = null;
+        }
+        catch
+        {
+            // 释放阶段忽略异常
+        }
+        finally
+        {
+            if (acquired)
+            {
+                try { _writeLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -483,9 +608,15 @@ internal sealed class SensorPipeClient : IDisposable
 
         _commandQueue.Writer.TryComplete();
         NotifyShutdownToAgent();
-        _writer?.Dispose();
-        _pipe?.Dispose();
-        _localFallback?.Dispose();
+        ClosePipeResources();
+
+        lock (_fallbackLock)
+        {
+            try { _localFollowupCts?.Cancel(); } catch { }
+            _localFallback?.Dispose();
+            _localFallback = null;
+        }
+
         _writeLock.Dispose();
         _fallbackWakeup.Dispose();
     }

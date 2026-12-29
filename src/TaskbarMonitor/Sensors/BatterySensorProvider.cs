@@ -1,12 +1,11 @@
-using System.Management;
 using System.Runtime.InteropServices;
 using TaskbarMonitor.Models;
 
 namespace TaskbarMonitor.Sensors;
 
 /// <summary>
-/// 笔记本电池状态采集器：通过 Win32 GetSystemPowerStatus 快速判定是否存在电池，
-/// 台式机无电池时直接返回 null 零额外开销；笔记本在详情面板展开时补充 WMI 实时充放电功率（W）。
+/// 笔记本电池状态采集器：通过纯 Win32 GetSystemPowerStatus 纳秒级读取电量与电源状态，
+/// 台式机无电池时直接返回 null 零额外开销；不走慢速同步 WMI 查询，避免在 80ms 详情首帧锁内拉起 WmiPrvSE 造成卡顿。
 /// </summary>
 internal static class BatterySensorProvider
 {
@@ -28,7 +27,7 @@ internal static class BatterySensorProvider
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
 
-    public static BatteryMetrics? Sample(bool includePowerRate)
+    public static BatteryMetrics? Sample()
     {
         if (!GetSystemPowerStatus(out var st))
         {
@@ -44,38 +43,12 @@ internal static class BatterySensorProvider
         bool isAcOnline = st.ACLineStatus == 1;
         bool isCharging = (st.BatteryFlag & BatteryFlagCharging) != 0;
         int? remainingSec = st.BatteryLifeTime > 0 ? st.BatteryLifeTime : null;
-        float? powerW = includePowerRate ? TryReadBatteryPowerWatts() : null;
 
         return new BatteryMetrics(
             ChargePercent: st.BatteryLifePercent,
             IsAcOnline: isAcOnline,
             IsCharging: isCharging,
             RemainingSeconds: remainingSec,
-            PowerRateW: powerW);
-    }
-
-    private static float? TryReadBatteryPowerWatts()
-    {
-        try
-        {
-            using var searcher = new ManagementObjectSearcher(@"root\WMI", "SELECT ChargeRate, DischargeRate FROM BatteryStatus");
-            using var results = searcher.Get();
-            foreach (var obj in results)
-            {
-                using (obj)
-                {
-                    uint chargeMw = Convert.ToUInt32(obj["ChargeRate"], System.Globalization.CultureInfo.InvariantCulture);
-                    uint dischargeMw = Convert.ToUInt32(obj["DischargeRate"], System.Globalization.CultureInfo.InvariantCulture);
-                    if (chargeMw is > 0 and < 500_000) return chargeMw / 1000f;
-                    if (dischargeMw is > 0 and < 500_000) return -(dischargeMw / 1000f);
-                }
-            }
-        }
-        catch
-        {
-            // 部分精简系统或 BIOS 不提供 BatteryStatus WMI 类时静默降级
-        }
-
-        return null;
+            PowerRateW: null);
     }
 }

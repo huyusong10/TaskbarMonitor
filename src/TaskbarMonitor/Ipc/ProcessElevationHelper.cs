@@ -1,9 +1,12 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 using TaskbarMonitor.Infrastructure;
 
 namespace TaskbarMonitor.Ipc;
+
+internal sealed record LaunchedProcessInfo(int Pid, SafeProcessHandle ProcessHandle);
 
 /// <summary>
 /// 管理双进程权限边界：
@@ -110,33 +113,46 @@ internal static class ProcessElevationHelper
     }
 
     /// <summary>
+    /// 获取当前登录用户 SID；无法识别时拒绝继续，防止降级放宽命名管道 ACL。
+    /// </summary>
+    internal static string GetCurrentUserSid()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        string? sid = identity.User?.Value;
+        if (string.IsNullOrWhiteSpace(sid))
+        {
+            throw new InvalidOperationException("无法获取当前用户 SID，拒绝构建未隔离命名管道");
+        }
+        return sid;
+    }
+
+    /// <summary>
     /// 构造仅授权当前登录用户 SID（GA）且附加 Medium 强制完整性标签（ML;;NW;;;ME）的 SDDL：
     /// 允许同用户 Medium IL 的 UI 进程读写 High IL 采集进程创建的命名管道，同时阻断其他用户与 Low IL 沙箱进程。
     /// </summary>
     internal static string BuildCurrentUserMediumPipeSddl(string? explicitUserSid = null)
     {
-        string sid;
-        if (!string.IsNullOrEmpty(explicitUserSid))
-        {
-            sid = explicitUserSid;
-        }
-        else
-        {
-            using var identity = WindowsIdentity.GetCurrent();
-            sid = identity.User?.Value ?? "AU";
-        }
+        string sid = !string.IsNullOrWhiteSpace(explicitUserSid) ? explicitUserSid : GetCurrentUserSid();
         return $"D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)";
     }
 
     /// <summary>
-    /// 在高权限进程内借用桌面 Shell（explorer.exe）的普通用户令牌降权启动 UI 进程（无 UAC 弹窗）
+    /// 在高权限进程内借用桌面 Shell（explorer.exe）的普通用户令牌降权启动 UI 进程（无 UAC 弹窗）。
+    /// 冷开机时 explorer.exe 可能尚未建出 Shell 窗口，因此在上限时间内轮询等待并保留进程句柄防止 PID 复用竞态。
     /// </summary>
-    public static int? LaunchUnelevated(string exePath, string arguments)
+    public static LaunchedProcessInfo? LaunchUnelevated(string exePath, string arguments, int waitForShellTimeoutMs = 15_000)
     {
+        long deadline = Environment.TickCount64 + Math.Max(0, waitForShellTimeoutMs);
         IntPtr shellWnd = GetShellWindow();
+        while (shellWnd == IntPtr.Zero && Environment.TickCount64 < deadline)
+        {
+            Thread.Sleep(250);
+            shellWnd = GetShellWindow();
+        }
+
         if (shellWnd == IntPtr.Zero)
         {
-            AppLogger.Warn("未找到桌面 Shell 窗口，无法降权拉起普通权限 UI 进程");
+            AppLogger.Warn($"等待 {waitForShellTimeoutMs}ms 仍未找到桌面 Shell 窗口，无法降权拉起普通权限 UI 进程");
             return null;
         }
 
@@ -190,9 +206,9 @@ internal static class ProcessElevationHelper
 
                     int pid = pi.dwProcessId;
                     _ = CloseHandle(pi.hThread);
-                    _ = CloseHandle(pi.hProcess);
+                    var procHandle = new SafeProcessHandle(pi.hProcess, ownsHandle: true);
                     AppLogger.Info($"已通过 Explorer 普通用户令牌降权启动 UI 进程 (PID={pid})");
-                    return pid;
+                    return new LaunchedProcessInfo(pid, procHandle);
                 }
                 finally
                 {

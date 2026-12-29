@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
@@ -10,14 +11,23 @@ namespace TaskbarMonitor.Ipc;
 
 /// <summary>
 /// 无头高权限采集代理（TaskbarMonitor.exe --sensor）：
-/// 不加载任何 WPF 界面模块，仅承载 PawnIO/LHM/NVML/内存/网速硬件采集与计划任务自启操作，
-/// 通过命名管道向普通权限 UI 进程推送遥测快照，并监听父 UI 进程存活防止产生孤儿进程。
+/// 不加载任何 WPF 界面模块，仅承载 PawnIO/LHM/NVML/内存/网速硬件采集与计划任务自启操作。
+/// 先建立父进程监控与首实例独占命名管道，再后台异步完成硬件初始化，消除冷开机 4 秒管道超时与 PID 复用孤儿隐患。
 /// </summary>
 internal static class SensorAgentHost
 {
     private const string AgentMutexName = @"Local\TaskbarMonitor_SensorAgent_v2";
 
-    public static int Run(int? parentPid)
+    private sealed class BorrowedProcessWaitHandle : WaitHandle
+    {
+        public BorrowedProcessWaitHandle(SafeProcessHandle processHandle)
+        {
+            // 仅在等待期间借用底层进程内核句柄，不接管释放权
+            SafeWaitHandle = new SafeWaitHandle(processHandle.DangerousGetHandle(), ownsHandle: false);
+        }
+    }
+
+    public static int Run(int? parentPid, SafeProcessHandle? parentProcessHandle = null)
     {
         using var mutex = new Mutex(true, AgentMutexName, out bool createdNew);
         if (!createdNew)
@@ -29,16 +39,26 @@ internal static class SensorAgentHost
 
         using var cts = new CancellationTokenSource();
         using var monitor = new HardwareMonitorService();
-        monitor.Initialize();
 
-        if (parentPid.HasValue)
+        // 先启动父进程存活监听（句柄直连优先，杜绝初始化耗时窗口内 PID 复用导致孤儿代理）
+        Task? parentWatcherTask = StartParentWatcher(parentPid, parentProcessHandle, cts);
+
+        // 后台异步初始化 LHM/PawnIO/PDH，同时主循环立刻创建独占命名管道接受 UI 连接，避免冷开机超时降级
+        Task initTask = Task.Run(() =>
         {
-            StartParentWatcher(parentPid.Value, cts);
-        }
+            try
+            {
+                monitor.Initialize();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("硬件监控后台初始化异常", ex);
+            }
+        });
 
         try
         {
-            RunServerLoopAsync(monitor, cts).GetAwaiter().GetResult();
+            RunServerLoopAsync(monitor, initTask, cts).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException)
         {
@@ -48,25 +68,68 @@ internal static class SensorAgentHost
         {
             AppLogger.Error("采集代理主循环异常退出", ex);
         }
+        finally
+        {
+            cts.Cancel();
+            try { initTask.Wait(2000); } catch { }
+            try { parentWatcherTask?.Wait(1000); } catch { }
+        }
 
         AppLogger.Info("高权限采集代理已退出");
         return 0;
     }
 
-    private static void StartParentWatcher(int parentPid, CancellationTokenSource cts)
+    private static Task? StartParentWatcher(int? parentPid, SafeProcessHandle? parentProcessHandle, CancellationTokenSource cts)
     {
-        _ = Task.Run(async () =>
+        if (parentProcessHandle is { IsInvalid: false, IsClosed: false })
+        {
+            return Task.Run(() =>
+            {
+                bool refAdded = false;
+                try
+                {
+                    parentProcessHandle.DangerousAddRef(ref refAdded);
+                    using var procWait = new BorrowedProcessWaitHandle(parentProcessHandle);
+                    WaitHandle[] handles = [procWait, cts.Token.WaitHandle];
+                    int signaled = WaitHandle.WaitAny(handles);
+                    if (signaled == 0 && !cts.IsCancellationRequested)
+                    {
+                        AppLogger.Info($"检测到 UI 进程 (PID={parentPid}) 已退出，采集代理随之退出");
+                        cts.Cancel();
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 正常退出阶段
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("监听父 UI 进程句柄退出异常", ex);
+                }
+                finally
+                {
+                    if (refAdded)
+                    {
+                        parentProcessHandle.DangerousRelease();
+                    }
+                }
+            });
+        }
+
+        if (!parentPid.HasValue) return null;
+
+        int pid = parentPid.Value;
+        return Task.Run(async () =>
         {
             try
             {
-                using var parent = Process.GetProcessById(parentPid);
+                using var parent = Process.GetProcessById(pid);
                 await parent.WaitForExitAsync(cts.Token);
-                AppLogger.Info($"检测到 UI 进程 (PID={parentPid}) 已退出，采集代理随之退出");
+                AppLogger.Info($"检测到 UI 进程 (PID={pid}) 已退出，采集代理随之退出");
                 cts.Cancel();
             }
             catch (ArgumentException)
             {
-                // 父进程在绑定前已退出
                 cts.Cancel();
             }
             catch (OperationCanceledException)
@@ -80,7 +143,7 @@ internal static class SensorAgentHost
         });
     }
 
-    private static async Task RunServerLoopAsync(HardwareMonitorService monitor, CancellationTokenSource cts)
+    private static async Task RunServerLoopAsync(HardwareMonitorService monitor, Task initTask, CancellationTokenSource cts)
     {
         var ct = cts.Token;
         int intervalMs = 1000;
@@ -110,14 +173,32 @@ internal static class SensorAgentHost
             }
         }
 
+        // 整个代理生命周期复用同一首实例独占管道句柄，断连后 Disconnect 等待重连，彻底消除间隙被抢占窗口
+        using var server = SensorPipeProtocol.CreateSecuredServerStream();
+
         while (!ct.IsCancellationRequested)
         {
-            using var server = SensorPipeProtocol.CreateSecuredServerStream();
-            await server.WaitForConnectionAsync(ct);
+            try
+            {
+                await server.WaitForConnectionAsync(ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (IOException ex)
+            {
+                AppLogger.Warn("命名管道等待连接异常，重置管道状态后继续等待", ex);
+                try { server.Disconnect(); } catch { }
+                try { await Task.Delay(200, ct); } catch (OperationCanceledException) { break; }
+                continue;
+            }
 
             using var writeLock = new SemaphoreSlim(1, 1);
             using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
             using var writer = new StreamWriter(server, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var sessionCt = sessionCts.Token;
 
             async Task SendAsync(SensorPipeMessage msg, CancellationToken sendCt)
             {
@@ -136,16 +217,7 @@ internal static class SensorAgentHost
                 }
             }
 
-            // 连上瞬间立即回传开机自启状态与管理员标识
-            await SendAsync(new SensorPipeMessage(
-                Type: "hello",
-                StartupEnabled: StartupManager.IsEnabled(),
-                IsElevatedAgent: ProcessElevationHelper.IsCurrentProcessElevated()), ct);
-
-            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var sessionCt = sessionCts.Token;
-
-            // 托管 CPU 首帧补推任务，确保切区/断连时立即取消并在会话释放 writeLock/writer/server 前完全收敛
+            // 托管 CPU 首帧补推与异步自启状态查询任务，确保断连或退出时先取消再全部收敛，绝不越界访问已释放流
             var followupLock = new object();
             CancellationTokenSource? activeFollowupCts = null;
             var pendingFollowups = new List<Task>();
@@ -203,100 +275,131 @@ internal static class SensorAgentHost
                 }
             }
 
-            // 命令读取任务
-            var readTask = Task.Run(async () =>
-            {
-                try
-                {
-                    while (!sessionCt.IsCancellationRequested && server.IsConnected)
-                    {
-                        string? line = await reader.ReadLineAsync(sessionCt);
-                        if (line is null) break;
+            Task? readTask = null;
+            Task? startupHelloTask = null;
 
-                        var cmd = SensorPipeProtocol.DeserializeCommand(line);
-                        if (cmd is null) continue;
-
-                        switch (cmd.Cmd)
-                        {
-                            case "config":
-                                if (cmd.IntervalMs is >= 500 and <= 10000)
-                                {
-                                    Volatile.Write(ref intervalMs, cmd.IntervalMs.Value);
-                                    if (wakeup.CurrentCount == 0) wakeup.Release();
-                                }
-                                break;
-
-                            case "detail":
-                                var nextScope = cmd.DetailScope
-                                    ?? (cmd.DetailOpen == true ? DetailSectionKind.Cpu : DetailSectionKind.None);
-                                if (nextScope != DetailSectionKind.Cpu)
-                                {
-                                    CancelPendingFollowup();
-                                }
-                                SetDetailTarget(nextScope, cmd.DetailDeviceId);
-                                break;
-
-                            case "adhoc":
-                                var (curScope, curDeviceId) = GetDetailTarget();
-                                var reqScope = cmd.DetailScope ?? curScope;
-                                string? reqDeviceId = cmd.DetailScope.HasValue ? cmd.DetailDeviceId : curDeviceId;
-                                if (reqScope == DetailSectionKind.None) reqScope = DetailSectionKind.Cpu;
-
-                                // 立即零等待返回首帧（RAM/GPU/NET 在 10~15ms 内即含完整 Top 5，CPU 即含完整每核柱阵）；
-                                // 仅当 CPU 进程差分基线刚初始化时，后台 160ms 后静默补推一帧 Top 5 进程，零阻塞打开窗口
-                                bool needCpuFollowup = reqScope == DetailSectionKind.Cpu && monitor.NeedsCpuProcessBaseline();
-                                var adhocSnap = monitor.Collect(reqScope, reqDeviceId, isAdHocRefresh: true);
-                                await SendAsync(new SensorPipeMessage("snapshot", Snapshot: adhocSnap), sessionCt);
-
-                                if (needCpuFollowup)
-                                {
-                                    ScheduleCpuFollowup();
-                                }
-                                else
-                                {
-                                    CancelPendingFollowup();
-                                }
-                                break;
-
-                            case "diag":
-                                string diag = monitor.GetDiagnosticSummary();
-                                await SendAsync(new SensorPipeMessage("diag", DiagnosticSummary: diag), sessionCt);
-                                break;
-
-                            case "startup":
-                                bool target = cmd.StartupEnable == true;
-                                bool ok = StartupManager.SetEnabled(target, out string err);
-                                await SendAsync(new SensorPipeMessage(
-                                    Type: "startup_result",
-                                    StartupEnabled: ok ? target : StartupManager.IsEnabled(),
-                                    StartupOk: ok,
-                                    StartupError: err), sessionCt);
-                                break;
-
-                            case "shutdown":
-                                AppLogger.Info("采集代理收到 UI 退出指令，准备清理释放");
-                                cts.Cancel();
-                                return;
-                        }
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    // 正常断开
-                }
-                catch (IOException)
-                {
-                    // 管道对端关闭
-                }
-                finally
-                {
-                    sessionCts.Cancel();
-                }
-            }, sessionCt);
-
-            // 主采样推送循环
             try
             {
+                // 连上瞬间立即回传管理员标识（不阻塞在 schtasks.exe），再后台异步补推开机自启状态
+                bool isElevated = ProcessElevationHelper.IsCurrentProcessElevated();
+                await SendAsync(new SensorPipeMessage(
+                    Type: "hello",
+                    StartupEnabled: null,
+                    IsElevatedAgent: isElevated), sessionCt);
+
+                startupHelloTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        bool startupEnabled = StartupManager.IsEnabled();
+                        if (!sessionCt.IsCancellationRequested && server.IsConnected)
+                        {
+                            await SendAsync(new SensorPipeMessage(
+                                Type: "hello",
+                                StartupEnabled: startupEnabled,
+                                IsElevatedAgent: isElevated), sessionCt);
+                        }
+                    }
+                    catch
+                    {
+                        // 握手期断开或取消时静默结束
+                    }
+                }, CancellationToken.None);
+
+                // 命令读取任务
+                readTask = Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (!sessionCt.IsCancellationRequested && server.IsConnected)
+                        {
+                            string? line = await reader.ReadLineAsync(sessionCt);
+                            if (line is null) break;
+
+                            var cmd = SensorPipeProtocol.DeserializeCommand(line);
+                            if (cmd is null) continue;
+
+                            switch (cmd.Cmd)
+                            {
+                                case "config":
+                                    if (cmd.IntervalMs is >= 500 and <= 10000)
+                                    {
+                                        Volatile.Write(ref intervalMs, cmd.IntervalMs.Value);
+                                        if (wakeup.CurrentCount == 0) wakeup.Release();
+                                    }
+                                    break;
+
+                                case "detail":
+                                    var nextScope = cmd.DetailScope
+                                        ?? (cmd.DetailOpen == true ? DetailSectionKind.Cpu : DetailSectionKind.None);
+                                    if (nextScope != DetailSectionKind.Cpu)
+                                    {
+                                        CancelPendingFollowup();
+                                    }
+                                    SetDetailTarget(nextScope, cmd.DetailDeviceId);
+                                    break;
+
+                                case "adhoc":
+                                    await initTask.WaitAsync(sessionCt);
+                                    var (curScope, curDeviceId) = GetDetailTarget();
+                                    var reqScope = cmd.DetailScope ?? curScope;
+                                    string? reqDeviceId = cmd.DetailScope.HasValue ? cmd.DetailDeviceId : curDeviceId;
+                                    if (reqScope == DetailSectionKind.None) reqScope = DetailSectionKind.Cpu;
+
+                                    bool needCpuFollowup = reqScope == DetailSectionKind.Cpu && monitor.NeedsCpuProcessBaseline();
+                                    var adhocSnap = monitor.Collect(reqScope, reqDeviceId, isAdHocRefresh: true);
+                                    await SendAsync(new SensorPipeMessage("snapshot", Snapshot: adhocSnap), sessionCt);
+
+                                    if (needCpuFollowup)
+                                    {
+                                        ScheduleCpuFollowup();
+                                    }
+                                    else
+                                    {
+                                        CancelPendingFollowup();
+                                    }
+                                    break;
+
+                                case "diag":
+                                    await initTask.WaitAsync(sessionCt);
+                                    string diag = monitor.GetDiagnosticSummary();
+                                    await SendAsync(new SensorPipeMessage("diag", DiagnosticSummary: diag), sessionCt);
+                                    break;
+
+                                case "startup":
+                                    bool target = cmd.StartupEnable == true;
+                                    bool ok = StartupManager.SetEnabled(target, out string err);
+                                    await SendAsync(new SensorPipeMessage(
+                                        Type: "startup_result",
+                                        StartupEnabled: ok ? target : StartupManager.IsEnabled(),
+                                        StartupOk: ok,
+                                        StartupError: err), sessionCt);
+                                    break;
+
+                                case "shutdown":
+                                    AppLogger.Info("采集代理收到 UI 退出指令，准备清理释放");
+                                    cts.Cancel();
+                                    return;
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // 正常断开
+                    }
+                    catch (IOException)
+                    {
+                        // 管道对端关闭
+                    }
+                    finally
+                    {
+                        sessionCts.Cancel();
+                    }
+                }, CancellationToken.None);
+
+                // 等待后台硬件初始化完成后再进入周期推送，保证连接不超时且首帧数据完整
+                await initTask.WaitAsync(sessionCt);
+
                 while (!sessionCt.IsCancellationRequested && server.IsConnected)
                 {
                     var (scope, deviceId) = GetDetailTarget();
@@ -313,22 +416,47 @@ internal static class SensorAgentHost
             }
             catch (IOException)
             {
-                // 管道断开，回到外层等待重连（若父 UI 已死则 watcher 会触发 cts.Cancel）
+                // 握手或采样期管道断开，回到外层断开复用并等待重连
             }
-
-            SetDetailTarget(DetailSectionKind.None, null);
-            CancelPendingFollowup();
-            sessionCts.Cancel();
-            try { await readTask; } catch { }
-
-            Task[] remainingFollowups;
-            lock (followupLock)
+            finally
             {
-                remainingFollowups = [.. pendingFollowups];
-            }
-            if (remainingFollowups.Length > 0)
-            {
-                try { await Task.WhenAll(remainingFollowups); } catch { }
+                SetDetailTarget(DetailSectionKind.None, null);
+                CancelPendingFollowup();
+                sessionCts.Cancel();
+
+                if (readTask is not null)
+                {
+                    try { await readTask; } catch { }
+                }
+                if (startupHelloTask is not null)
+                {
+                    try { await startupHelloTask; } catch { }
+                }
+
+                Task[] remainingFollowups;
+                lock (followupLock)
+                {
+                    remainingFollowups = [.. pendingFollowups];
+                }
+                if (remainingFollowups.Length > 0)
+                {
+                    try { await Task.WhenAll(remainingFollowups); } catch { }
+                }
+
+                // 无论管道处于 Connected 还是 Broken 态都必须无条件调用 Disconnect() 触发内核 DisconnectNamedPipe；
+                // 不能以 server.IsConnected 为前提（对端异常断流后 PipeState.Broken 会使 IsConnected=false，跳过将导致下次 WaitForConnectionAsync 抛 ERROR_NO_DATA）
+                try
+                {
+                    server.Disconnect();
+                }
+                catch (InvalidOperationException)
+                {
+                    // 已处于 WaitingToConnect 或 Closed 状态时忽略
+                }
+                catch (IOException)
+                {
+                    // 句柄瞬态异常交由下一轮 WaitForConnectionAsync 统一重置
+                }
             }
         }
     }

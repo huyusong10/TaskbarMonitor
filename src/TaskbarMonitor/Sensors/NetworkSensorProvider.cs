@@ -99,7 +99,19 @@ internal sealed class NetworkSensorProvider : IDisposable
 
             if (readFailed)
             {
+                // 多网卡场景下若有任意网卡统计读取失败，禁止用残缺总和推进差分基线，
+                // 避免下一拍该网卡恢复后凭空计入其历史累计字节引发 GB/s 假尖峰与累计流量污染
                 _needsRescan = true;
+                _hasBaseline = false;
+                _lastMetrics = new NetworkMetrics(
+                    0,
+                    0,
+                    _cachedSummary,
+                    _cachedIsFallback,
+                    SessionDownloadBytes: _sessionRxBytes,
+                    SessionUploadBytes: _sessionTxBytes,
+                    PrimaryAdapter: includeDetails ? BuildPrimaryAdapterDetail() : null);
+                return _lastMetrics;
             }
 
             long now = Stopwatch.GetTimestamp();

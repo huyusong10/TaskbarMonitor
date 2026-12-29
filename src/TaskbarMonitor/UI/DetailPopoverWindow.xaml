@@ -17,16 +17,27 @@
         TextOptions.TextRenderingMode="ClearType"
         PreviewKeyDown="Window_PreviewKeyDown">
 
-    <!-- 外层留 10px 透明边距给柔和阴影；外框宽高完全由固定常量控制，彻底消除运行期与切区跳变 -->
-    <Border x:Name="OuterShell"
-            Width="344"
-            Height="444"
-            Margin="10"
-            CornerRadius="12"
-            BorderThickness="1">
-        <Border.Effect>
-            <DropShadowEffect BlurRadius="14" ShadowDepth="3" Direction="270" Opacity="0.22" Color="#000000" />
-        </Border.Effect>
+    <Grid x:Name="RootShellGrid" HorizontalAlignment="Center" VerticalAlignment="Center">
+        <!-- 静态投影底板与动态内容解耦：仅活跃/休眠高度变化时重绘，避免 SoftwareOnly 模式下 1Hz 刷新反复重算整窗高斯模糊 -->
+        <Border x:Name="ShellShadowBackdrop"
+                Width="344"
+                Height="444"
+                Margin="10"
+                CornerRadius="12"
+                Background="#FFFAFBFD"
+                IsHitTestVisible="False">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="14" ShadowDepth="3" Direction="270" Opacity="0.22" Color="#000000" />
+            </Border.Effect>
+        </Border>
+
+        <!-- 外层留 10px 透明边距给柔和阴影；外框宽高完全由固定常量控制，彻底消除运行期与切区跳变 -->
+        <Border x:Name="OuterShell"
+                Width="344"
+                Height="444"
+                Margin="10"
+                CornerRadius="12"
+                BorderThickness="1">
 
         <Grid>
             <!-- 赛博冷青主题专用顶部 2.5px 渐变光条 -->
@@ -78,5 +89,6 @@
                 <StackPanel x:Name="ContentHost" />
             </StackPanel>
         </Grid>
-    </Border>
+        </Border>
+    </Grid>
 </Window>

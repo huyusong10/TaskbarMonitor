@@ -36,6 +36,7 @@ public partial class App : Application
 
     private CancellationTokenSource? _appCts;
     private Task? _sensorClientTask;
+    private DispatcherTimer? _envSettleTimer;
     private volatile HardwareSnapshot? _latestSnapshot;
     private bool _cachedSystemLightTheme;
     private int _envRefreshPending;
@@ -86,15 +87,24 @@ public partial class App : Application
             onClickCancelled: CancelPendingOrOpenDetail,
             onRightClick: ShowNativeMenuAt,
             onTaskbarRecreated: HandleTaskbarRecreated,
-            onDpiChanged: OnEnvironmentChanged,
-            onDragOffsetChanged: () =>
+            onDpiChanged: OnEnvironmentChanged);
+
+        // 切分辨率/DPI/重排时 Explorer 任务栏几何通常异步滞后 150~300ms 完成，单次尾帧定时器负责对齐最终坐标
+        _envSettleTimer = new DispatcherTimer(DispatcherPriority.Normal, Dispatcher)
+        {
+            Interval = TimeSpan.FromMilliseconds(300)
+        };
+        _envSettleTimer.Tick += (_, _) =>
+        {
+            _envSettleTimer.Stop();
+            _cachedSystemLightTheme = TaskbarTracker.IsSystemTaskbarLightTheme();
+            AttachAndRenderBar(forceRender: true, refreshGeometry: true);
+            if (_detailPopover.IsOpen)
             {
-                if (_detailPopover.IsOpen)
-                {
-                    var active = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
-                    _detailPopover.RepositionForDpiChange(_childHost, active);
-                }
-            });
+                var refreshed = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
+                _detailPopover.RepositionForDpiChange(_childHost, refreshed);
+            }
+        };
 
         // 挂载任务栏子窗并立刻绘制初始占位帧
         AttachAndRenderBar(forceRender: true, refreshGeometry: true);
@@ -146,7 +156,7 @@ public partial class App : Application
                 }
                 else
                 {
-                    _detailPopover.UpdateIfOpen(snapshot, _childHost, refreshedSlot);
+                    _detailPopover.UpdateIfOpen(snapshot, _childHost, refreshedSlot, _cachedSystemLightTheme);
                 }
             }
         }, DispatcherPriority.Normal);
@@ -177,6 +187,7 @@ public partial class App : Application
         {
             _cachedSystemLightTheme = TaskbarTracker.IsSystemTaskbarLightTheme();
             AttachAndRenderBar(forceRender: true, refreshGeometry: true);
+            ScheduleEnvironmentSettlePass();
         }, DispatcherPriority.Normal);
     }
 
@@ -193,7 +204,15 @@ public partial class App : Application
                 var refreshed = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
                 _detailPopover.RepositionForDpiChange(_childHost, refreshed);
             }
+            ScheduleEnvironmentSettlePass();
         }, DispatcherPriority.Normal);
+    }
+
+    private void ScheduleEnvironmentSettlePass()
+    {
+        if (_envSettleTimer is null) return;
+        _envSettleTimer.Stop();
+        _envSettleTimer.Start();
     }
 
     private static void SignalExistingInstanceToReveal()
@@ -354,7 +373,7 @@ public partial class App : Application
             }
 
             var refreshedSlot = _barRenderer.FindSlotByKey(targetSlot.SlotKey) ?? targetSlot;
-            _detailPopover.ShowOrSwitchToSlot(refreshedSlot, _childHost, _latestSnapshot);
+            _detailPopover.ShowOrSwitchToSlot(refreshedSlot, _childHost, _latestSnapshot, _cachedSystemLightTheme);
         }
         catch (Exception ex)
         {
@@ -681,7 +700,8 @@ public partial class App : Application
         try { _sensorClientTask?.Wait(500); } catch { }
         try { _activateListenerTask?.Wait(500); } catch { }
 
-        _detailPopover?.Close();
+        _envSettleTimer?.Stop();
+        _detailPopover?.ForceClose();
         _childHost?.Dispose();
         _sensorClient?.Dispose();
         _taskbarTracker?.Dispose();

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -46,6 +47,7 @@ public partial class DetailPopoverWindow : Window
 
     private IntPtr _hwnd;
     private bool _hasShownOnce;
+    private bool _allowClose;
     private DashboardThemeKey? _lastThemeKey;
     private BarSlotHitRegion? _activeSlot;
     private TaskbarChildHost? _lastHost;
@@ -56,7 +58,6 @@ public partial class DetailPopoverWindow : Window
     private int _lastPosY = int.MinValue;
     private int _lastPosW = int.MinValue;
     private int _lastPosH = int.MinValue;
-    private long _lastActivatedTickMs;
     private long _lastDeactivatedTickMs;
     private DashboardPalette _palette = DashboardPalette.Light;
 
@@ -235,12 +236,31 @@ public partial class DetailPopoverWindow : Window
         _ = NativeMethods.SetWindowLongPtr(_hwnd, NativeMethods.GWL_EXSTYLE, exStyle);
     }
 
+    internal void ForceClose()
+    {
+        _allowClose = true;
+        Close();
+    }
+
+    protected override void OnClosing(CancelEventArgs e)
+    {
+        if (!_allowClose)
+        {
+            // 拦截 Alt+F4 / 系统关闭，转为安全隐藏而非销毁可复用窗口，防止详情面板永久报废或泄露后台详采
+            e.Cancel = true;
+            HidePopover();
+            return;
+        }
+        base.OnClosing(e);
+    }
+
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
         if (!IsOpen) return;
 
-        if ((Environment.TickCount64 - _lastActivatedTickMs) < 150)
+        // 仅在窗口仍为前景或用户明确正在点击任务栏常驻条时保留开启；切往其他应用/Win/Alt+Tab 立即收起
+        if (_hwnd != IntPtr.Zero && NativeMethods.GetForegroundWindow() == _hwnd)
         {
             return;
         }
@@ -306,9 +326,11 @@ public partial class DetailPopoverWindow : Window
     }
 
     /// <summary>
-    /// 展开或原地切换至目标槽位：已开启状态下不经过 Hide/Show，直接替换三卡片内容并平移至新槽位正上方
+    /// 展开或原地切换至目标槽位：
+    /// 首次打开前先 EnsureHandle 并在目标屏按目标 DPI 预定位后再 Show，彻底消除异 DPI 副屏跨屏首开跳动；
+    /// 已开启状态下不经过 Hide/Show，直接替换三卡片内容并平移至新槽位正上方。
     /// </summary>
-    internal void ShowOrSwitchToSlot(BarSlotHitRegion targetSlot, TaskbarChildHost host, HardwareSnapshot? snapshot)
+    internal void ShowOrSwitchToSlot(BarSlotHitRegion targetSlot, TaskbarChildHost host, HardwareSnapshot? snapshot, bool isSystemLight)
     {
         bool wasOpen = IsOpen;
         bool slotChanged = !string.Equals(_activeSlot?.SlotKey, targetSlot.SlotKey, StringComparison.OrdinalIgnoreCase);
@@ -319,22 +341,29 @@ public partial class DetailPopoverWindow : Window
         {
             ApplyDpiTextMode(host.CurrentTaskbar.Dpi);
         }
-        ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
+        ApplyTheme(isSystemLight);
         RenderSection(snapshot, targetSlot);
 
-        _lastActivatedTickMs = Environment.TickCount64;
         if (!wasOpen)
         {
             _lastPosX = int.MinValue;
             _lastPosY = int.MinValue;
             _lastPosW = int.MinValue;
             _lastPosH = int.MinValue;
+
+            if (_hwnd == IntPtr.Zero)
+            {
+                _ = new WindowInteropHelper(this).EnsureHandle();
+            }
+
+            UpdateLayout();
+            PositionAboveSlot(host, targetSlot, forceReposition: true, showWindow: false);
             Show();
             _hasShownOnce = true;
         }
 
         UpdateLayout();
-        PositionAboveSlot(host, targetSlot, forceReposition: !wasOpen || slotChanged);
+        PositionAboveSlot(host, targetSlot, forceReposition: !wasOpen || slotChanged, showWindow: true);
         Activate();
         if (_hwnd != IntPtr.Zero)
         {
@@ -394,7 +423,7 @@ public partial class DetailPopoverWindow : Window
         return true;
     }
 
-    internal void UpdateIfOpen(HardwareSnapshot snapshot, TaskbarChildHost host, BarSlotHitRegion? refreshedSlot)
+    internal void UpdateIfOpen(HardwareSnapshot snapshot, TaskbarChildHost host, BarSlotHitRegion? refreshedSlot, bool isSystemLight)
     {
         if (!IsOpen) return;
 
@@ -419,7 +448,7 @@ public partial class DetailPopoverWindow : Window
         {
             ApplyDpiTextMode(host.CurrentTaskbar.Dpi);
         }
-        ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
+        ApplyTheme(isSystemLight);
         RenderSection(snapshot, _activeSlot);
         UpdateLayout();
         PositionAboveSlot(host, _activeSlot, forceReposition: false);
@@ -443,6 +472,8 @@ public partial class DetailPopoverWindow : Window
 
         if (Math.Abs(OuterShell.Height - shellH) > 0.1) OuterShell.Height = shellH;
         if (Math.Abs(OuterShell.Width - ShellWidthDip) > 0.1) OuterShell.Width = ShellWidthDip;
+        if (Math.Abs(ShellShadowBackdrop.Height - shellH) > 0.1) ShellShadowBackdrop.Height = shellH;
+        if (Math.Abs(ShellShadowBackdrop.Width - ShellWidthDip) > 0.1) ShellShadowBackdrop.Width = ShellWidthDip;
         ApplyScaledWindowSize();
     }
 
@@ -455,18 +486,18 @@ public partial class DetailPopoverWindow : Window
 
         if (Math.Abs(_currentFitScale - 1.0) > 0.005)
         {
-            if (OuterShell.LayoutTransform is not ScaleTransform st || Math.Abs(st.ScaleX - _currentFitScale) > 0.005)
+            if (RootShellGrid.LayoutTransform is not ScaleTransform st || Math.Abs(st.ScaleX - _currentFitScale) > 0.005)
             {
-                OuterShell.LayoutTransform = new ScaleTransform(_currentFitScale, _currentFitScale);
+                RootShellGrid.LayoutTransform = new ScaleTransform(_currentFitScale, _currentFitScale);
             }
         }
-        else if (OuterShell.LayoutTransform != Transform.Identity)
+        else if (RootShellGrid.LayoutTransform != Transform.Identity)
         {
-            OuterShell.LayoutTransform = Transform.Identity;
+            RootShellGrid.LayoutTransform = Transform.Identity;
         }
     }
 
-    private void PositionAboveSlot(TaskbarChildHost host, BarSlotHitRegion slot, bool forceReposition)
+    private void PositionAboveSlot(TaskbarChildHost host, BarSlotHitRegion slot, bool forceReposition, bool showWindow = true)
     {
         if (_hwnd == IntPtr.Zero) return;
         var tb = host.CurrentTaskbar;
@@ -520,11 +551,12 @@ public partial class DetailPopoverWindow : Window
         _lastPosW = popW;
         _lastPosH = popH;
 
+        uint flags = NativeMethods.SWP_NOACTIVATE | (showWindow ? NativeMethods.SWP_SHOWWINDOW : 0u);
         _ = NativeMethods.SetWindowPos(
             _hwnd,
             NativeMethods.HWND_TOPMOST,
             targetX, targetY, popW, popH,
-            NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+            flags);
     }
 
     private void ApplyTheme(bool isSystemLight)
@@ -547,6 +579,7 @@ public partial class DetailPopoverWindow : Window
 
         OuterShell.Background = _palette.ShellBg;
         OuterShell.BorderBrush = _palette.ShellBorder;
+        ShellShadowBackdrop.Background = _palette.ShellBg;
         if (_palette.TopAccent is not null)
         {
             TopAccentStrip.Background = _palette.TopAccent;
@@ -1477,7 +1510,7 @@ public partial class DetailPopoverWindow : Window
 
         for (int i = 0; i < count; i++)
         {
-            if (!values[i].HasValue) continue;
+            if (!values[i].HasValue || !float.IsFinite(values[i]!.Value)) continue;
             double x = count > 1 ? width * i / (count - 1) : width;
             double norm = Math.Clamp((values[i]!.Value - minVal) / span, 0.0, 1.0);
             double y = height - padY - norm * usableH;
@@ -1533,8 +1566,10 @@ public partial class DetailPopoverWindow : Window
         double maxSpeed = 0;
         for (int i = 0; i < copyCount; i++)
         {
-            double d = Math.Max(0, history[srcStart + i].NetDownBytesPerSec);
-            double u = Math.Max(0, history[srcStart + i].NetUpBytesPerSec);
+            double rawD = history[srcStart + i].NetDownBytesPerSec;
+            double rawU = history[srcStart + i].NetUpBytesPerSec;
+            double d = double.IsFinite(rawD) ? Math.Max(0, rawD) : 0;
+            double u = double.IsFinite(rawU) ? Math.Max(0, rawU) : 0;
             downSamples[dstStart + i] = d;
             upSamples[dstStart + i] = u;
             if (d > maxSpeed) maxSpeed = d;

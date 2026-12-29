@@ -24,13 +24,14 @@ public sealed class NvidiaGpuProvider : IDisposable
     private sealed class GpuEntry
     {
         public required string Id { get; init; }
+        public string? InstanceId { get; init; }
         public required string FullName { get; init; }
         public required string ShortName { get; init; }
         public uint? PciBus { get; init; }
         public uint? PciDevice { get; init; }
         public IntPtr Handle { get; init; }
         public SystemProcessSampler.Luid? CachedD3dLuid { get; set; }
-        public bool D3dLuidResolved { get; set; }
+        public long NextD3dLuidRetryTickMs { get; set; }
     }
 
     public string StatusNote { get; private set; } = "未初始化";
@@ -55,6 +56,7 @@ public sealed class NvidiaGpuProvider : IDisposable
                     _entries.Add(new GpuEntry
                     {
                         Id = $"nv:{a.InstanceId}",
+                        InstanceId = a.InstanceId,
                         FullName = a.FriendlyName,
                         ShortName = HardwareFormatter.ShortenGpuName(a.FriendlyName),
                         PciBus = a.PciBus,
@@ -127,6 +129,7 @@ public sealed class NvidiaGpuProvider : IDisposable
                 _entries.Add(new GpuEntry
                 {
                     Id = id,
+                    InstanceId = matchedAdapter?.InstanceId,
                     FullName = fullName,
                     ShortName = HardwareFormatter.ShortenGpuName(fullName),
                     PciBus = bus ?? matchedAdapter?.PciBus,
@@ -220,7 +223,8 @@ public sealed class NvidiaGpuProvider : IDisposable
         string? targetDeviceId = null)
     {
         EnsureInitialized(adapters);
-        var results = new List<DeviceMetrics>(_entries.Count);
+        var results = new List<DeviceMetrics>(Math.Max(_entries.Count, adapters.Count));
+        var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var nvAdapters = adapters.Where(a => a.IsNvidia).ToList();
         bool sawAwakeGpu = false;
         bool anyCoreMetricSucceeded = false;
@@ -232,6 +236,7 @@ public sealed class NvidiaGpuProvider : IDisposable
 
             if (matchedAdapter is { IsSleeping: true })
             {
+                emittedIds.Add(entry.Id);
                 results.Add(new DeviceMetrics(
                     entry.Id,
                     entry.ShortName,
@@ -312,6 +317,7 @@ public sealed class NvidiaGpuProvider : IDisposable
                 (string.IsNullOrEmpty(targetDeviceId) || string.Equals(targetDeviceId, entry.Id, StringComparison.OrdinalIgnoreCase));
             GpuDetailInfo? detail = needThisGpuDetail ? SampleDetail(entry) : null;
 
+            emittedIds.Add(entry.Id);
             results.Add(new DeviceMetrics(
                 entry.Id,
                 entry.ShortName,
@@ -339,6 +345,43 @@ public sealed class NvidiaGpuProvider : IDisposable
             else if (++_consecutiveAllFailTicks >= MaxConsecutiveAllFailTicks)
             {
                 ResetNvmlForReinit($"NVML 连续 {MaxConsecutiveAllFailTicks} 次采集全部失败，已重置句柄等待自愈");
+            }
+        }
+
+        // 兜底稳定槽位：当物理 N 卡处于 D3->D0 唤醒瞬态或驱动 TDR 15 秒重连冷却期时，
+        // 仍按同一稳定 ID 输出降级占位，确保任务栏总宽不骤缩且已打开的 GPU 详情窗不被强行关闭
+        foreach (var adapter in nvAdapters)
+        {
+            string stableId = $"nv:{adapter.InstanceId}";
+            if (emittedIds.Contains(stableId)) continue;
+
+            if (adapter.IsSleeping)
+            {
+                results.Add(new DeviceMetrics(
+                    stableId,
+                    HardwareFormatter.ShortenGpuName(adapter.FriendlyName),
+                    adapter.FriendlyName,
+                    IsGpu: true,
+                    TemperatureC: null,
+                    PowerW: 0f,
+                    ClockMHz: null,
+                    LoadPercent: 0f,
+                    IsSleeping: true,
+                    SourceNote: "NVML (D3 休眠跳过查询)"));
+            }
+            else
+            {
+                results.Add(new DeviceMetrics(
+                    stableId,
+                    HardwareFormatter.ShortenGpuName(adapter.FriendlyName),
+                    adapter.FriendlyName,
+                    IsGpu: true,
+                    TemperatureC: null,
+                    PowerW: null,
+                    ClockMHz: null,
+                    LoadPercent: null,
+                    IsSleeping: false,
+                    SourceNote: StatusNote));
             }
         }
 
@@ -409,13 +452,16 @@ public sealed class NvidiaGpuProvider : IDisposable
         CollectNvmlProcesses(entry.Handle, isCompute: true, pidMem, unknownMemPids);
 
         // Windows WDDM 下 NVML 返回的活动进程列表显存字段通常为 NVML_VALUE_NOT_AVAILABLE，
-        // 仅针对这批 NVML 已知活动 PID 调用同源 D3DKMTQueryStatistics(Local) 补全精确专用显存（耗时 < 1ms）
+        // 仅按当前活跃卡 InstanceId 换取 LUID 并对 NVML 活动 PID 调用 D3DKMTQueryStatistics(Local) 补全精确驻留显存（零唤醒兄弟卡）
         if (unknownMemPids.Count > 0)
         {
-            if (!entry.D3dLuidResolved)
+            if (!entry.CachedD3dLuid.HasValue && Environment.TickCount64 >= entry.NextD3dLuidRetryTickMs)
             {
-                entry.CachedD3dLuid = SystemProcessSampler.TryFindAdapterLuidByPci(entry.PciBus, entry.PciDevice);
-                entry.D3dLuidResolved = true;
+                entry.CachedD3dLuid = SystemProcessSampler.TryFindAdapterLuidByDeviceInstanceId(entry.InstanceId);
+                if (!entry.CachedD3dLuid.HasValue)
+                {
+                    entry.NextD3dLuidRetryTickMs = Environment.TickCount64 + InitRetryCooldownMs;
+                }
             }
 
             if (entry.CachedD3dLuid.HasValue)

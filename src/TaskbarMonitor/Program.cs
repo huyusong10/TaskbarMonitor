@@ -31,23 +31,47 @@ internal static class Program
         // 若由开机计划任务或管理员终端以高权限启动：自动降权派生普通权限 UI 进程，自身原地充当高权限采集代理
         if (!isUiMode && ProcessElevationHelper.IsCurrentProcessElevated())
         {
+            // 若普通权限 UI 实例已在运行，直接唤出并复位，避免高权限入口重复派生进程
+            if (TrySignalExistingUiWithoutWpf())
+            {
+                return 0;
+            }
+
             string? exePath = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(exePath))
             {
                 // 提前切到采集代理独立日志，避免派生 --ui 后双进程并发写同一 app.log 互相锁文件
                 AppLogger.ConfigureProcessLogFile("sensor-agent.log");
-                int? uiPid = ProcessElevationHelper.LaunchUnelevated(exePath, "--ui");
-                if (uiPid.HasValue)
+                var launched = ProcessElevationHelper.LaunchUnelevated(exePath, "--ui", waitForShellTimeoutMs: 15_000);
+                if (launched is not null)
                 {
-                    return SensorAgentHost.Run(parentPid: uiPid.Value);
+                    using var uiProcessHandle = launched.ProcessHandle;
+                    return SensorAgentHost.Run(parentPid: launched.Pid, parentProcessHandle: uiProcessHandle);
                 }
-                AppLogger.ConfigureProcessLogFile("app.log");
-                AppLogger.Warn("降权派生 UI 进程失败，回退当前进程直接启动界面");
+
+                // 架构红线：绝不在高权限进程内强行启动 UI 并向普通权限 Shell_TrayWnd 执行 SetParent
+                AppLogger.Error("等待桌面 Shell 超时且降权派生 UI 进程失败，按同权隔离约束中止启动");
+                return 1;
             }
         }
 
         AppLogger.ConfigureProcessLogFile("app.log");
         return RunWpfUi(spawnedByElevatedParent: isUiMode);
+    }
+
+    // 在不触发 WPF 类型加载的前提下探测已有 UI 实例并发送复位唤出信号
+    private static bool TrySignalExistingUiWithoutWpf()
+    {
+        try
+        {
+            using var ev = EventWaitHandle.OpenExisting(@"Local\TaskbarMonitor_ActivateEvent_v1");
+            ev.Set();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // 禁止内联：防止 JIT 编译 Main 时提前加载 PresentationFramework / PresentationCore，保证 --sensor 代理真正零 WPF 开销

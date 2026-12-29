@@ -1,4 +1,5 @@
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Ipc;
@@ -413,5 +414,97 @@ public sealed class SensorAndThemeContractTests
         Assert.True(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Gpu, "nv:1"), gpu1Slot));
         Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Gpu, "intel:0"), gpu1Slot));
         Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Cpu, "cpu:0"), gpu1Slot));
+    }
+
+    [Fact]
+    public void SensorPipeProtocol_SessionScopedPipeName_IsolatesSessionsAndUsers()
+    {
+        string s1UserA = SensorPipeProtocol.BuildSessionScopedPipeName(1, "S-1-5-21-100-200-300-1001");
+        string s1UserA2 = SensorPipeProtocol.BuildSessionScopedPipeName(1, "S-1-5-21-100-200-300-1001");
+        string s2UserA = SensorPipeProtocol.BuildSessionScopedPipeName(2, "S-1-5-21-100-200-300-1001");
+        string s1UserB = SensorPipeProtocol.BuildSessionScopedPipeName(1, "S-1-5-21-100-200-300-1002");
+
+        Assert.Equal(s1UserA, s1UserA2);
+        Assert.NotEqual(s1UserA, s2UserA);
+        Assert.NotEqual(s1UserA, s1UserB);
+        Assert.DoesNotContain("S-1-5-21", s1UserA, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SensorPipeProtocol_CorruptedJson_ReturnsNullInsteadOfThrowing()
+    {
+        AppLogger.SuppressFileWriteForTests = true;
+        try
+        {
+            Assert.Null(SensorPipeProtocol.DeserializeCommand("{ truncated"));
+            Assert.Null(SensorPipeProtocol.DeserializeMessage("{ truncated"));
+        }
+        finally
+        {
+            AppLogger.SuppressFileWriteForTests = false;
+        }
+    }
+
+    [Fact]
+    public void SystemProcessSampler_D3dkmtProcessSegmentGroupUsageOffset_Is16BytesAfterQueryResult()
+    {
+        // 验证 WDK d3dkmthk.h 布局：Budget(+0), Requested(+8), Usage(+16)，避免再次错读 Requested
+        Assert.Equal(0, (int)Marshal.OffsetOf<SystemProcessSampler.D3dkmtProcessSegmentGroupInfo>("Budget"));
+        Assert.Equal(8, (int)Marshal.OffsetOf<SystemProcessSampler.D3dkmtProcessSegmentGroupInfo>("Requested"));
+        Assert.Equal(16, (int)Marshal.OffsetOf<SystemProcessSampler.D3dkmtProcessSegmentGroupInfo>("Usage"));
+    }
+
+    [Fact]
+    public void LhmHardwareProvider_SameVendorDualGpu_ClaimsDistinctAdaptersWithoutWakingSleepingSibling()
+    {
+        var igpu = new DevicePowerMonitor.DisplayAdapterPowerInfo(
+            InstanceId: @"PCI\VEN_1002&DEV_164E\1",
+            FriendlyName: "AMD Radeon(TM) Graphics",
+            PciBus: 0x0C,
+            PciDevice: 0,
+            PowerState: DevicePowerMonitor.DevicePowerState.D0);
+
+        var dgpu = new DevicePowerMonitor.DisplayAdapterPowerInfo(
+            InstanceId: @"PCI\VEN_1002&DEV_747E\2",
+            FriendlyName: "AMD Radeon RX 7800 XT",
+            PciBus: 0x03,
+            PciDevice: 0,
+            PowerState: DevicePowerMonitor.DevicePowerState.D3);
+
+        var adapters = new[] { igpu, dgpu };
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 即使两张卡在 LHM 中的名称与 FriendlyName 不完全一致，也不得重复绑定到首张 D0 核显
+        var first = LhmHardwareProvider.MatchPhysicalAdapter("/gpu-amd/0", "Radeon Graphics", adapters, isIntel: false, claimed);
+        var second = LhmHardwareProvider.MatchPhysicalAdapter("/gpu-amd/1", "Radeon RX 7800 XT", adapters, isIntel: false, claimed);
+
+        Assert.NotNull(first);
+        Assert.NotNull(second);
+        Assert.NotEqual(first.InstanceId, second.InstanceId);
+        Assert.Equal(igpu.InstanceId, first.InstanceId);
+        Assert.Equal(dgpu.InstanceId, second.InstanceId);
+        Assert.True(second.IsSleeping);
+    }
+
+    [Fact]
+    public void LhmHardwareProvider_ResolveNonNvidiaVramMb_HandlesDiscreteAndIntegratedGpusDistinctly()
+    {
+        // Intel 核显（UHD 770 / 125H）：无 GPU Memory Total，D3D Dedicated 常报 0 MB，必须取 D3D Shared Memory Used
+        var (igpuUsed, igpuTotal) = LhmHardwareProvider.ResolveNonNvidiaVramMb(
+            gpuMemUsedMb: null,
+            d3dDedicatedUsedMb: 0f,
+            d3dSharedUsedMb: 640f,
+            gpuMemTotalMb: null);
+        Assert.Equal(640f, igpuUsed);
+        Assert.Null(igpuTotal);
+
+        // AMD / Intel Arc 独显：有 GPU Memory Total，必须优先取专用已用显存，不被共享内存覆盖
+        var (dgpuUsed, dgpuTotal) = LhmHardwareProvider.ResolveNonNvidiaVramMb(
+            gpuMemUsedMb: 6144f,
+            d3dDedicatedUsedMb: 6100f,
+            d3dSharedUsedMb: 128f,
+            gpuMemTotalMb: 16384f);
+        Assert.Equal(6144f, dgpuUsed);
+        Assert.Equal(16384f, dgpuTotal);
     }
 }

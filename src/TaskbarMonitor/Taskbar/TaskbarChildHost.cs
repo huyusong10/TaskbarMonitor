@@ -19,7 +19,6 @@ internal sealed class TaskbarChildHost : IDisposable
     private readonly Action<NativeMethods.POINT> _onRightClick;
     private readonly Action _onTaskbarRecreated;
     private readonly Action _onDpiChanged;
-    private readonly Action _onDragOffsetChanged;
 
     private readonly string _windowClassName;
     private readonly IntPtr _hInstance;
@@ -56,8 +55,7 @@ internal sealed class TaskbarChildHost : IDisposable
         Action onClickCancelled,
         Action<NativeMethods.POINT> onRightClick,
         Action onTaskbarRecreated,
-        Action onDpiChanged,
-        Action onDragOffsetChanged)
+        Action onDpiChanged)
     {
         _config = config;
         _onLeftClick = onLeftClick;
@@ -65,7 +63,6 @@ internal sealed class TaskbarChildHost : IDisposable
         _onRightClick = onRightClick;
         _onTaskbarRecreated = onTaskbarRecreated;
         _onDpiChanged = onDpiChanged;
-        _onDragOffsetChanged = onDragOffsetChanged;
 
         _hInstance = NativeMethods.GetModuleHandleW(null);
         _arrowCursor = NativeMethods.LoadCursorW(IntPtr.Zero, new IntPtr(NativeMethods.IDC_ARROW));
@@ -241,20 +238,25 @@ internal sealed class TaskbarChildHost : IDisposable
 
     /// <summary>
     /// 判断用户此刻或刚过去 220ms 内正在与任务栏常驻条进行鼠标点击交互。
-    /// 因 Shell_TrayWnd 位于 explorer.exe 线程，跨线程 WM_ACTIVATE(WA_INACTIVE) 可能晚于 WM_LBUTTONUP 数十毫秒才抵达详情窗，
-    /// 仅靠实时按住状态会在快速点击切区时误关面板，需结合近期交互时间戳兜底。
+    /// 必须同时满足光标位于常驻条矩形内，且当前处于按下状态或前景窗口就是宿主任务栏，
+    /// 既防止跨线程 WM_ACTIVATE(WA_INACTIVE) 误关快速切区，又杜绝点击其他应用或按 Win/Alt+Tab 时误吞失活导致浮层常驻卡死。
     /// </summary>
     public bool IsPointerClickingOnBar()
     {
-        if (_leftButtonDown) return true;
-        if ((Environment.TickCount64 - _lastBarInteractionTickMs) < 220) return true;
-
         var rect = GetScreenBoundsPx();
         if (rect.Width <= 0 || rect.Height <= 0) return false;
 
         var pt = NativeMethods.GetCursorScreenPosition();
         bool inRect = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
         if (!inRect) return false;
+
+        if (_leftButtonDown) return true;
+
+        bool fgIsTaskbar = _parentTaskbarHwnd != IntPtr.Zero && NativeMethods.GetForegroundWindow() == _parentTaskbarHwnd;
+        if ((Environment.TickCount64 - _lastBarInteractionTickMs) < 220 && fgIsTaskbar)
+        {
+            return true;
+        }
 
         bool buttonDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
                        || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RBUTTON) & 0x8000) != 0;
@@ -420,13 +422,17 @@ internal sealed class TaskbarChildHost : IDisposable
                     int dxPx = now.X - _dragStartCursor.X;
                     if (_hasDragged || Math.Abs(dxPx) >= 5)
                     {
-                        _hasDragged = true;
+                        if (!_hasDragged)
+                        {
+                            // 进入拖动立即收起已展开的详情浮层，避免释放拖动后浮层滞留在失活顶层死态
+                            _hasDragged = true;
+                            _onClickCancelled();
+                        }
                         double deltaDip = dxPx / _currentTaskbar.Scale;
                         double signedDelta = _config.DockAlignment == TaskbarDockAlignment.Right ? -deltaDip : deltaDip;
                         double maxOffsetDip = Math.Max(0, (_currentTaskbar.TaskbarRectPx.Width - _dibWidth) / _currentTaskbar.Scale);
                         _config.HorizontalOffsetDip = Math.Clamp(Math.Round(_dragStartOffsetDip + signedDelta), 0, maxOffsetDip);
                         RepositionOnly();
-                        _onDragOffsetChanged();
                     }
                 }
                 return IntPtr.Zero;

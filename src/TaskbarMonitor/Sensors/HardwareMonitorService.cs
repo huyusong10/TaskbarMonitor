@@ -78,9 +78,14 @@ public sealed class HardwareMonitorService : IDisposable
             long tick = isAdHocRefresh ? _tickIndex : _tickIndex++;
             bool rescanTopology = !isAdHocRefresh && (tick == 0 || (tick % TopologyRescanTicks == 0));
 
-            // 主节拍每拍刷新 PDH 全核硬件效能计数（~0.4ms，与任务管理器口径一致）；若 PDH 不可用则回退墙钟 Idle 差分
+            // 主节拍每拍刷新 PDH 全核硬件效能计数（~0.4ms，与任务管理器口径一致）；若 PDH 运行期失效则自动冷却重连并暂回退墙钟 Idle 差分
             if (!isAdHocRefresh)
             {
+                if (!_pdhCpuSampler.IsReady)
+                {
+                    _pdhCpuSampler.TryRecoverIfNeeded();
+                }
+
                 if (_pdhCpuSampler.IsReady)
                 {
                     _pdhCpuSampler.UpdateTick();
@@ -160,13 +165,13 @@ public sealed class HardwareMonitorService : IDisposable
                 network = network with { TopTcpProcesses = topTcp };
             }
 
-            // 低频（每 5 拍，且仅 CPU 详情展开时采集）：笔记本电池与 WMI 功率
+            // 低频（每 5 拍，且仅 CPU 详情展开时采集）：纯 Win32 电池电量与电源态（<0.01ms，无同步 WMI 阻塞）
             BatteryMetrics? battery = null;
             if (needCpuDetails)
             {
                 if (_cachedBattery is null || tick - _lastBatteryTick >= BatteryDivideTicks)
                 {
-                    _cachedBattery = BatterySensorProvider.Sample(includePowerRate: true);
+                    _cachedBattery = BatterySensorProvider.Sample();
                     _lastBatteryTick = tick;
                 }
                 battery = _cachedBattery;

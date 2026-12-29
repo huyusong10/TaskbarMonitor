@@ -82,6 +82,7 @@ public sealed class LhmHardwareProvider : IDisposable
     {
         var gpus = new List<DeviceMetrics>();
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var claimedAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DeviceMetrics? cpu = null;
 
         // 仅当存在至少一块处于活跃（非 D3）态的 Intel/AMD 物理显卡时，才延迟启用 LHM GPU 采集组
@@ -109,7 +110,7 @@ public sealed class LhmHardwareProvider : IDisposable
                 }
                 else if (_gpuGroupEnabled && hw.HardwareType is HardwareType.GpuIntel or HardwareType.GpuAmd)
                 {
-                    var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, includeGpuDetails, targetGpuId);
+                    var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, claimedAdapterIds, includeGpuDetails, targetGpuId);
                     if (gpu is not null)
                     {
                         emittedIds.Add(gpu.Id);
@@ -286,11 +287,12 @@ public sealed class LhmHardwareProvider : IDisposable
     private static DeviceMetrics? SampleNonNvidiaGpu(
         IHardware gpuHw,
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> physicalAdapters,
+        ISet<string> claimedAdapterIds,
         bool includeDetails,
         string? targetGpuId)
     {
         bool isIntel = gpuHw.HardwareType == HardwareType.GpuIntel;
-        var matchedAdapter = MatchPhysicalAdapter(gpuHw, physicalAdapters, isIntel);
+        var matchedAdapter = MatchPhysicalAdapter(gpuHw.Identifier.ToString(), gpuHw.Name, physicalAdapters, isIntel, claimedAdapterIds);
 
         string id = matchedAdapter is not null
             ? $"gpu:{matchedAdapter.InstanceId}"
@@ -367,14 +369,16 @@ public sealed class LhmHardwareProvider : IDisposable
         if (needThisGpuDetail)
         {
             float? memClock = FindSensorValue(sensors, SensorType.Clock, "GPU Memory");
-            float? sharedUsedMb = FindSensorValue(sensors, SensorType.SmallData, "D3D Shared Memory Used")
-                                  ?? FindSensorValue(sensors, SensorType.SmallData, "GPU Memory Used");
-            float? dedicatedTotalMb = FindSensorValue(sensors, SensorType.SmallData, "GPU Memory Total");
+            var (usedMb, totalMb) = ResolveNonNvidiaVramMb(
+                gpuMemUsedMb: FindSensorValue(sensors, SensorType.SmallData, "GPU Memory Used"),
+                d3dDedicatedUsedMb: FindSensorValue(sensors, SensorType.SmallData, "D3D Dedicated Memory Used"),
+                d3dSharedUsedMb: FindSensorValue(sensors, SensorType.SmallData, "D3D Shared Memory Used"),
+                gpuMemTotalMb: FindSensorValue(sensors, SensorType.SmallData, "GPU Memory Total"));
             float? fanPct = FindSensorValue(sensors, SensorType.Control, "GPU Fan");
 
             detail = new GpuDetailInfo(
-                VramUsedBytes: sharedUsedMb.HasValue ? (long)(sharedUsedMb.Value * 1024 * 1024) : null,
-                VramTotalBytes: dedicatedTotalMb.HasValue ? (long)(dedicatedTotalMb.Value * 1024 * 1024) : null,
+                VramUsedBytes: usedMb.HasValue ? (long)(usedMb.Value * 1024 * 1024) : null,
+                VramTotalBytes: totalMb.HasValue ? (long)(totalMb.Value * 1024 * 1024) : null,
                 MemoryClockMHz: memClock,
                 PowerLimitW: null,
                 FanSpeedPercent: fanPct.HasValue ? (int)MathF.Round(fanPct.Value) : null,
@@ -398,21 +402,78 @@ public sealed class LhmHardwareProvider : IDisposable
             GpuDetail: detail);
     }
 
-    private static DevicePowerMonitor.DisplayAdapterPowerInfo? MatchPhysicalAdapter(
-        IHardware gpuHw,
+    /// <summary>
+    /// 按单次采样内“已认领集合”一对一绑定 LHM 显卡与物理 PnP 显示适配器，
+    /// 彻底避免同厂商双显卡（AMD 核显+独显 / Intel 核显+Arc 独显）全部回落首张卡导致误唤醒 D3 休眠卡与槽位 ID 冲突。
+    /// </summary>
+    internal static DevicePowerMonitor.DisplayAdapterPowerInfo? MatchPhysicalAdapter(
+        string hardwareIdentifier,
+        string hardwareName,
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters,
-        bool isIntel)
+        bool isIntel,
+        ISet<string> claimedInstanceIds)
     {
-        var vendorAdapters = adapters.Where(a => isIntel ? a.IsIntel : a.IsAmd).ToList();
-        if (vendorAdapters.Count == 0) return null;
-        if (vendorAdapters.Count == 1) return vendorAdapters[0];
+        var unclaimed = adapters
+            .Where(a => (isIntel ? a.IsIntel : a.IsAmd) && !claimedInstanceIds.Contains(a.InstanceId))
+            .ToList();
+        if (unclaimed.Count == 0) return null;
 
-        string decodedId = Uri.UnescapeDataString(gpuHw.Identifier.ToString()).Replace('#', '\\');
-        return vendorAdapters.FirstOrDefault(a =>
-                   decodedId.Contains(a.InstanceId, StringComparison.OrdinalIgnoreCase))
-               ?? vendorAdapters.FirstOrDefault(a =>
-                   a.FriendlyName.Equals(gpuHw.Name, StringComparison.OrdinalIgnoreCase))
-               ?? vendorAdapters[0];
+        DevicePowerMonitor.DisplayAdapterPowerInfo? matched = null;
+        if (unclaimed.Count == 1)
+        {
+            matched = unclaimed[0];
+        }
+        else
+        {
+            string decodedId = Uri.UnescapeDataString(hardwareIdentifier).Replace('#', '\\');
+            matched = unclaimed.FirstOrDefault(a =>
+                          decodedId.Contains(a.InstanceId, StringComparison.OrdinalIgnoreCase))
+                      ?? unclaimed.FirstOrDefault(a =>
+                          a.FriendlyName.Equals(hardwareName, StringComparison.OrdinalIgnoreCase))
+                      ?? unclaimed.FirstOrDefault(a =>
+                          !string.IsNullOrWhiteSpace(hardwareName) && hardwareName.Length >= 4 &&
+                          (a.FriendlyName.Contains(hardwareName, StringComparison.OrdinalIgnoreCase) ||
+                           hardwareName.Contains(a.FriendlyName, StringComparison.OrdinalIgnoreCase)));
+
+            if (matched is null)
+            {
+                int slash = hardwareIdentifier.LastIndexOf('/');
+                if (slash >= 0 && int.TryParse(hardwareIdentifier[(slash + 1)..], out int hwIndex)
+                    && hwIndex >= 0 && hwIndex < unclaimed.Count)
+                {
+                    matched = unclaimed[hwIndex];
+                }
+                else
+                {
+                    matched = unclaimed[0];
+                }
+            }
+        }
+
+        if (matched is not null)
+        {
+            claimedInstanceIds.Add(matched.InstanceId);
+        }
+        return matched;
+    }
+
+    /// <summary>
+    /// 按是否存在专用显存总量区分独显与核显口径：
+    /// 独显（AMD / Intel Arc）优先取专用已用显存匹配专用总量；
+    /// 核显（UHD 770 / 125H Arc 核显）无专用总显存，且 WDDM 会暴露为 0 的 D3D Dedicated Memory Used，必须优先取共享已用显存。
+    /// </summary>
+    internal static (float? UsedMb, float? TotalMb) ResolveNonNvidiaVramMb(
+        float? gpuMemUsedMb,
+        float? d3dDedicatedUsedMb,
+        float? d3dSharedUsedMb,
+        float? gpuMemTotalMb)
+    {
+        if (gpuMemTotalMb is > 0f)
+        {
+            return (gpuMemUsedMb ?? d3dDedicatedUsedMb ?? d3dSharedUsedMb, gpuMemTotalMb);
+        }
+
+        return (d3dSharedUsedMb ?? gpuMemUsedMb ?? d3dDedicatedUsedMb, null);
     }
 
     private static float? FindSensorValue(ISensor[] sensors, SensorType type, string exactName)

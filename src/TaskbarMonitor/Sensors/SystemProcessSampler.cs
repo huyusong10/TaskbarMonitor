@@ -26,8 +26,11 @@ internal sealed class SystemProcessSampler
     private const uint ErrorInsufficientBuffer = 122;
 
     private const uint ProcessQueryInformation = 0x0400;
-    private const uint KmtQaiTypeAdapterAddress = 6;
     private const int D3dkmtQueryProcessSegmentGroup = 9;
+    // x64 D3DKMT_QUERYSTATISTICS.QueryResult 偏移：Type(4) + AdapterLuid(8) + Padding(4) + hProcess(8) = 24
+    private const int D3dkmtQueryResultOffset = 24;
+    // WDK ntddvdeo.h: GUID_DISPLAY_DEVICE_ARRIVAL，按单张活跃卡 InstanceId 解析设备接口路径而不枚举休眠兄弟卡
+    private static readonly Guid GuidDisplayDeviceArrival = new("1CA05180-A699-450A-9A0C-DE4FBE3DDD89");
 
     // 超过 8 秒未刷新视为基线陈旧（弹窗关闭重开场景），避免跨超长间隔算平均把瞬时尖峰抹平
     private const double MaxFreshBaselineAgeSec = 8.0;
@@ -40,6 +43,7 @@ internal sealed class SystemProcessSampler
 
     private Dictionary<int, ProcessCpuBaseline>? _prevProcessCpu;
     private long _prevProcessTimestamp;
+    private IReadOnlyList<ProcessUsageEntry> _lastTopCpuProcesses = [];
 
     internal readonly record struct RawProcessRecord(
         int Pid,
@@ -105,38 +109,23 @@ internal sealed class SystemProcessSampler
         public int HighPart;
     }
 
+    // WDK d3dkmthk.h: D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP_INFORMATION
+    // 注意：+8 是 Requested，+16（总偏移 40）才是进程真实驻留显存 Usage（实机核对与 PDH Local Usage 完全一致）
     [StructLayout(LayoutKind.Sequential)]
-    private struct D3dkmtAdapterInfo
+    internal struct D3dkmtProcessSegmentGroupInfo
     {
+        public ulong Budget;
+        public ulong Requested;
+        public ulong Usage;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct D3dkmtOpenAdapterFromDeviceName
+    {
+        [MarshalAs(UnmanagedType.LPWStr)]
+        public string PDeviceName;
         public uint HAdapter;
         public Luid AdapterLuid;
-        public uint NumOfSources;
-        public int PresentMoveRegionsPreferred;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct D3dkmtEnumAdapters
-    {
-        public uint NumAdapters;
-        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)]
-        public D3dkmtAdapterInfo[] Adapters;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct D3dkmtQueryAdapterInfo
-    {
-        public uint HAdapter;
-        public uint Type;
-        public IntPtr PrivateDriverData;
-        public uint PrivateDriverDataSize;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct D3dkmtAdapterAddress
-    {
-        public uint BusNumber;
-        public uint DeviceNumber;
-        public uint FunctionNumber;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -154,11 +143,23 @@ internal sealed class SystemProcessSampler
         int tableClass,
         uint reserved);
 
-    [DllImport("gdi32.dll")]
-    private static extern int D3DKMTEnumAdapters(ref D3dkmtEnumAdapters pData);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern int CM_Get_Device_Interface_List_SizeW(
+        out uint pulLen,
+        ref Guid interfaceClassGuid,
+        string pDeviceID,
+        uint ulFlags);
+
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+    private static extern int CM_Get_Device_Interface_ListW(
+        ref Guid interfaceClassGuid,
+        string pDeviceID,
+        char[] buffer,
+        uint bufferLen,
+        uint ulFlags);
 
     [DllImport("gdi32.dll")]
-    private static extern int D3DKMTQueryAdapterInfo(ref D3dkmtQueryAdapterInfo pData);
+    private static extern int D3DKMTOpenAdapterFromDeviceName(ref D3dkmtOpenAdapterFromDeviceName pData);
 
     [DllImport("gdi32.dll")]
     private static extern int D3DKMTCloseAdapter(ref D3dkmtCloseAdapter pData);
@@ -248,12 +249,14 @@ internal sealed class SystemProcessSampler
         {
             _prevProcessCpu = null;
             _prevProcessTimestamp = 0;
+            _lastTopCpuProcesses = [];
         }
     }
 
     /// <summary>
     /// 仅在 CPU 详情展开时按需采样 Top 5 CPU 进程与全机进程/线程总数：
     /// 优先使用硬件 CycleTime 差分并按任务管理器同源 CPU 总负载归一化，彻底规避 Windows 11 传统滴答漏算多核进程（如 ffmpeg 报 0%）的缺陷。
+    /// 若距上次采样不足 50ms（如 160ms 补推与 1s 主节拍紧邻到达），复用上次排行且不前移基线，防止短暂冲刷成空载。
     /// </summary>
     public (IReadOnlyList<CoreLoadSample> PerCoreLoads, IReadOnlyList<ProcessUsageEntry> TopCpuProcesses, int ProcessCount, int ThreadCount, bool JustInitializedBaseline)
         SampleCpuDetails(float? authoritativeTotalCpuPct = null, int maxTopProcesses = 5)
@@ -270,10 +273,15 @@ internal sealed class SystemProcessSampler
                 threadCount += p.ThreadCount;
             }
 
+            double procAge = _prevProcessTimestamp > 0 ? (now - _prevProcessTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
+            if (_prevProcessCpu is not null && procAge < 0.05)
+            {
+                return (_cachedPerCoreLoads, _lastTopCpuProcesses, procCount, threadCount, false);
+            }
+
             IReadOnlyList<ProcessUsageEntry> topCpu = [];
             bool justInit = false;
-            double procAge = _prevProcessTimestamp > 0 ? (now - _prevProcessTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
-            if (_prevProcessCpu is not null && procAge is >= 0.05 and <= MaxFreshBaselineAgeSec && procs.Count > 0)
+            if (_prevProcessCpu is not null && procAge <= MaxFreshBaselineAgeSec && procs.Count > 0)
             {
                 var rawDeltas = new List<(int Pid, string Name, ulong DeltaCycles, long DeltaTime100Ns)>(procs.Count);
                 ulong idleDeltaCycles = 0;
@@ -308,10 +316,12 @@ internal sealed class SystemProcessSampler
                     maxTopProcesses,
                     totalReference: 100.0,
                     formatter: val => string.Create(CultureInfo.InvariantCulture, $"{val:F1}%"));
+                _lastTopCpuProcesses = topCpu;
             }
             else if (procs.Count > 0)
             {
                 justInit = true;
+                _lastTopCpuProcesses = [];
             }
 
             if (procs.Count > 0)
@@ -430,54 +440,46 @@ internal sealed class SystemProcessSampler
     }
 
     /// <summary>
-    /// 按 PCI Bus/Device 精确定位活跃物理显卡对应的 WDDM Adapter LUID（仅在目标活跃 GPU 展开详情时调用，绝不枚举唤醒休眠卡）
+    /// 按单张活跃物理显卡的 PnP InstanceId 解析其 GUID_DISPLAY_DEVICE_ARRIVAL 接口路径并直连 D3DKMTOpenAdapterFromDeviceName 获取 LUID：
+    /// 只打开当前这一张活跃卡并立即关闭，绝不枚举触碰同机处于 D3 休眠的核显或独显，同时兼容无直连显示器的 Optimus Render-Only 独显。
     /// </summary>
-    internal static Luid? TryFindAdapterLuidByPci(uint? pciBus, uint? pciDevice)
+    internal static Luid? TryFindAdapterLuidByDeviceInstanceId(string? pnpInstanceId)
     {
-        if (!pciBus.HasValue || !pciDevice.HasValue) return null;
+        if (string.IsNullOrWhiteSpace(pnpInstanceId)) return null;
 
         try
         {
-            var ea = new D3dkmtEnumAdapters { Adapters = new D3dkmtAdapterInfo[16] };
-            if (D3DKMTEnumAdapters(ref ea) != 0 || ea.NumAdapters == 0) return null;
+            Guid classGuid = GuidDisplayDeviceArrival;
+            if (CM_Get_Device_Interface_List_SizeW(out uint len, ref classGuid, pnpInstanceId, 0) != 0 || len <= 1)
+            {
+                return null;
+            }
 
-            Luid? matched = null;
-            int addrSize = Marshal.SizeOf<D3dkmtAdapterAddress>();
-            IntPtr pAddr = Marshal.AllocHGlobal(addrSize);
+            char[] buf = new char[len];
+            if (CM_Get_Device_Interface_ListW(ref classGuid, pnpInstanceId, buf, len, 0) != 0)
+            {
+                return null;
+            }
+
+            int nul = Array.IndexOf(buf, '\0');
+            string deviceInterfacePath = nul > 0 ? new string(buf, 0, nul) : string.Empty;
+            if (string.IsNullOrWhiteSpace(deviceInterfacePath)) return null;
+
+            var open = new D3dkmtOpenAdapterFromDeviceName { PDeviceName = deviceInterfacePath };
+            if (D3DKMTOpenAdapterFromDeviceName(ref open) != 0 || open.HAdapter == 0)
+            {
+                return null;
+            }
+
             try
             {
-                int count = (int)Math.Min(ea.NumAdapters, (uint)ea.Adapters.Length);
-                for (int i = 0; i < count; i++)
-                {
-                    if (!matched.HasValue)
-                    {
-                        var q = new D3dkmtQueryAdapterInfo
-                        {
-                            HAdapter = ea.Adapters[i].HAdapter,
-                            Type = KmtQaiTypeAdapterAddress,
-                            PrivateDriverData = pAddr,
-                            PrivateDriverDataSize = (uint)addrSize
-                        };
-                        if (D3DKMTQueryAdapterInfo(ref q) == 0)
-                        {
-                            var addr = Marshal.PtrToStructure<D3dkmtAdapterAddress>(pAddr);
-                            if (addr.BusNumber == pciBus.Value && addr.DeviceNumber == pciDevice.Value)
-                            {
-                                matched = ea.Adapters[i].AdapterLuid;
-                            }
-                        }
-                    }
-
-                    var close = new D3dkmtCloseAdapter { HAdapter = ea.Adapters[i].HAdapter };
-                    _ = D3DKMTCloseAdapter(ref close);
-                }
+                return open.AdapterLuid;
             }
             finally
             {
-                Marshal.FreeHGlobal(pAddr);
+                var close = new D3dkmtCloseAdapter { HAdapter = open.HAdapter };
+                _ = D3DKMTCloseAdapter(ref close);
             }
-
-            return matched;
         }
         catch
         {
@@ -486,7 +488,7 @@ internal sealed class SystemProcessSampler
     }
 
     /// <summary>
-    /// 通过 WDDM 内核 D3DKMTQueryStatistics(PROCESS_SEGMENT_GROUP, Local) 批量读取指定 PID 列表在目标显卡上的精确专用显存（字节）。
+    /// 通过 WDDM 内核 D3DKMTQueryStatistics(PROCESS_SEGMENT_GROUP, Local) 批量读取指定 PID 列表在目标显卡上的精确驻留显存（字节）。
     /// Windows WDDM 下 NVML 进程显存统一返回 NVML_VALUE_NOT_AVAILABLE，此处走任务管理器同源接口补全精确数值。
     /// </summary>
     internal static Dictionary<int, long> QueryProcessDedicatedVramBatch(Luid adapterLuid, IEnumerable<int> pids)
@@ -515,8 +517,8 @@ internal sealed class SystemProcessSampler
 
                     if (D3DKMTQueryStatistics(qBuf) == 0)
                     {
-                        // QueryResult 起始于偏移 24（0x18）：+0 Budget (ulong)，+8 CurrentUsage (ulong)
-                        ulong usage = unchecked((ulong)Marshal.ReadInt64(qBuf, 32));
+                        var segInfo = Marshal.PtrToStructure<D3dkmtProcessSegmentGroupInfo>(IntPtr.Add(qBuf, D3dkmtQueryResultOffset));
+                        ulong usage = segInfo.Usage;
                         if (usage > 0)
                         {
                             result[pid] = usage > long.MaxValue ? long.MaxValue : (long)usage;
