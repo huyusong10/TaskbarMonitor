@@ -15,18 +15,20 @@
         TextOptions.TextFormattingMode="Display"
         TextOptions.TextRenderingMode="ClearType">
 
-    <Border x:Name="RootBorder"
-            Margin="0,3,0,3"
+    <!-- 样式 4：精密双色标牌槽（高度 38 DIP 居中嵌于 48 DIP 任务栏，带柔和玻璃渐变与 1px 轮廓边） -->
+    <Border x:Name="DockBorder"
+            Height="38"
+            Margin="0,5,0,5"
             Padding="8,2,8,2"
-            CornerRadius="5"
-            Background="Transparent"
-            VerticalAlignment="Stretch"
-            MouseEnter="RootBorder_MouseEnter"
-            MouseLeave="RootBorder_MouseLeave"
-            MouseLeftButtonDown="RootBorder_MouseLeftButtonDown"
-            MouseLeftButtonUp="RootBorder_MouseLeftButtonUp"
-            MouseMove="RootBorder_MouseMove"
-            MouseRightButtonUp="RootBorder_MouseRightButtonUp">
+            CornerRadius="6"
+            BorderThickness="1"
+            VerticalAlignment="Center"
+            MouseEnter="DockBorder_MouseEnter"
+            MouseLeave="DockBorder_MouseLeave"
+            MouseLeftButtonDown="DockBorder_MouseLeftButtonDown"
+            MouseLeftButtonUp="DockBorder_MouseLeftButtonUp"
+            MouseMove="DockBorder_MouseMove"
+            MouseRightButtonUp="DockBorder_MouseRightButtonUp">
         <StackPanel x:Name="DevicesPanel"
                     Orientation="Horizontal"
                     VerticalAlignment="Center" />

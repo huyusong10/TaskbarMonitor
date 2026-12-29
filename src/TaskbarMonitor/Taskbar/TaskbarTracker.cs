@@ -4,8 +4,9 @@ using Microsoft.Win32;
 namespace TaskbarMonitor.Taskbar;
 
 /// <summary>
-/// 追踪 Windows 11 任务栏位置、DPI、深浅色主题、全屏遮挡状态与 Z-order，
-/// 让透明无边框窗口以非侵入方式稳定贴合在任务栏左下角。
+/// 追踪 Windows 11 任务栏位置、DPI、深浅色主题、全屏遮挡状态与 Z-order。
+/// 关键机制：除监听前台切换外，专门针对 explorer.exe 订阅 EVENT_OBJECT_SHOW..REORDER，
+/// 当鼠标悬浮任务栏图标弹出预览缩略图并抬升 Shell_TrayWnd 时，毫秒级将常驻条夹回“预览窗下方、任务栏正上方”。
 /// </summary>
 internal sealed class TaskbarTracker : IDisposable
 {
@@ -24,31 +25,69 @@ internal sealed class TaskbarTracker : IDisposable
     }
 
     private IntPtr _foregroundHook;
-    private NativeMethods.WinEventDelegate? _hookCallback;
+    private IntPtr _explorerHook;
+    private uint _hookedExplorerPid;
+    private NativeMethods.WinEventDelegate? _foregroundCallback;
+    private NativeMethods.WinEventDelegate? _explorerCallback;
 
     public event Action? EnvironmentChanged;
+    public event Action? TaskbarZOrderPossiblyChanged;
 
     public void StartTracking()
     {
         if (_foregroundHook == IntPtr.Zero)
         {
             // 保持委托字段引用防止被 GC 回收导致原生回调崩溃
-            _hookCallback = OnWinEvent;
+            _foregroundCallback = OnForegroundEvent;
             _foregroundHook = NativeMethods.SetWinEventHook(
                 NativeMethods.EVENT_SYSTEM_FOREGROUND,
                 NativeMethods.EVENT_SYSTEM_FOREGROUND,
                 IntPtr.Zero,
-                _hookCallback,
+                _foregroundCallback,
                 0,
                 0,
                 NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
         }
 
+        EnsureExplorerHookAttached();
+
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
-    private void OnWinEvent(
+    /// <summary>
+    /// 绑定或重绑 explorer.exe 窗口显示/重排事件钩子（Explorer 重启后 PID 会变，需自动重挂）
+    /// </summary>
+    public void EnsureExplorerHookAttached()
+    {
+        IntPtr primaryTaskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
+        if (primaryTaskbar == IntPtr.Zero) return;
+
+        _ = NativeMethods.GetWindowThreadProcessId(primaryTaskbar, out uint explorerPid);
+        if (explorerPid == 0 || (explorerPid == _hookedExplorerPid && _explorerHook != IntPtr.Zero))
+        {
+            return;
+        }
+
+        if (_explorerHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_explorerHook);
+            _explorerHook = IntPtr.Zero;
+        }
+
+        _explorerCallback = OnExplorerWindowEvent;
+        _explorerHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_OBJECT_SHOW,
+            NativeMethods.EVENT_OBJECT_REORDER,
+            IntPtr.Zero,
+            _explorerCallback,
+            explorerPid,
+            0,
+            NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+        _hookedExplorerPid = _explorerHook != IntPtr.Zero ? explorerPid : 0;
+    }
+
+    private void OnForegroundEvent(
         IntPtr hWinEventHook,
         uint eventType,
         IntPtr hwnd,
@@ -60,8 +99,23 @@ internal sealed class TaskbarTracker : IDisposable
         EnvironmentChanged?.Invoke();
     }
 
+    private void OnExplorerWindowEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        // 只关注顶层窗口显示、隐藏或 Z-order 重排（例如 TaskListThumbnailWnd 悬浮预览弹窗出现/消失）
+        if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+        TaskbarZOrderPossiblyChanged?.Invoke();
+    }
+
     private void OnUserPreferenceChanged(object? sender, UserPreferenceChangedEventArgs e)
     {
+        NativeContextMenu.RefreshSystemTheme();
         EnvironmentChanged?.Invoke();
     }
 
@@ -126,7 +180,6 @@ internal sealed class TaskbarTracker : IDisposable
 
         uint dpi = NativeMethods.GetMonitorDpi(hMon);
 
-        // 任务栏开启自动隐藏且几乎完全收起到屏幕外（露出高度不足 12px）时视为折叠
         int visibleTop = Math.Max(tbRect.Top, monInfo.rcMonitor.Top);
         int visibleBottom = Math.Min(tbRect.Bottom, monInfo.rcMonitor.Bottom);
         bool collapsed = isAutoHide && (visibleBottom - visibleTop < 12 || !NativeMethods.IsWindowVisible(taskbarHwnd));
@@ -217,27 +270,28 @@ internal sealed class TaskbarTracker : IDisposable
     }
 
     /// <summary>
-    /// 精准维护层级：仅当任务栏窗口确实跑到本窗口上方时才补一次不抢焦点的置顶，
-    /// 避免在开始菜单/系统通知面板展开时与之争抢层级。
+    /// 将常驻条精准维持在任务栏正上方（同时位于缩略图预览窗、开始菜单等系统浮层下方）。
+    /// 仅当检测到任务栏已跑到本窗口前面时才调整 Z-order，避免平时无谓重排。
     /// </summary>
     public static void EnsureAboveTaskbar(IntPtr overlayHwnd, IntPtr taskbarHwnd)
     {
         if (overlayHwnd == IntPtr.Zero || taskbarHwnd == IntPtr.Zero) return;
+        if (!IsWindowAbove(taskbarHwnd, overlayHwnd)) return;
 
-        bool taskbarIsAboveUs = false;
-        IntPtr cursor = NativeMethods.GetWindow(overlayHwnd, NativeMethods.GW_HWNDPREV);
-        int guard = 0;
-        while (cursor != IntPtr.Zero && guard++ < 64)
-        {
-            if (cursor == taskbarHwnd)
-            {
-                taskbarIsAboveUs = true;
-                break;
-            }
-            cursor = NativeMethods.GetWindow(cursor, NativeMethods.GW_HWNDPREV);
-        }
+        // 先尝试插到“紧贴任务栏正上方”的位置（即任务栏前驱窗口的正后方），不遮挡预览窗与开始菜单
+        IntPtr prevOfTaskbar = NativeMethods.GetWindow(taskbarHwnd, NativeMethods.GW_HWNDPREV);
+        IntPtr insertAfter = (prevOfTaskbar != IntPtr.Zero && prevOfTaskbar != overlayHwnd)
+            ? prevOfTaskbar
+            : NativeMethods.HWND_TOPMOST;
 
-        if (taskbarIsAboveUs)
+        NativeMethods.SetWindowPos(
+            overlayHwnd,
+            insertAfter,
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+
+        // 若因跨 Z-order band 导致定向插入未越过任务栏，则回退 HWND_TOPMOST 兜底确保不消失
+        if (IsWindowAbove(taskbarHwnd, overlayHwnd))
         {
             NativeMethods.SetWindowPos(
                 overlayHwnd,
@@ -245,6 +299,18 @@ internal sealed class TaskbarTracker : IDisposable
                 0, 0, 0, 0,
                 NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         }
+    }
+
+    private static bool IsWindowAbove(IntPtr candidateAbove, IntPtr reference)
+    {
+        IntPtr cursor = NativeMethods.GetWindow(reference, NativeMethods.GW_HWNDPREV);
+        int guard = 0;
+        while (cursor != IntPtr.Zero && guard++ < 128)
+        {
+            if (cursor == candidateAbove) return true;
+            cursor = NativeMethods.GetWindow(cursor, NativeMethods.GW_HWNDPREV);
+        }
+        return false;
     }
 
     public static void ApplyOverlayWindowStyles(IntPtr hwnd)
@@ -261,11 +327,19 @@ internal sealed class TaskbarTracker : IDisposable
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
 
+        if (_explorerHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_explorerHook);
+            _explorerHook = IntPtr.Zero;
+            _explorerCallback = null;
+            _hookedExplorerPid = 0;
+        }
+
         if (_foregroundHook != IntPtr.Zero)
         {
             NativeMethods.UnhookWinEvent(_foregroundHook);
             _foregroundHook = IntPtr.Zero;
-            _hookCallback = null;
+            _foregroundCallback = null;
         }
     }
 }

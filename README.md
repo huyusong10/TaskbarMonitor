@@ -18,14 +18,20 @@ Windows 11 任务栏左下角硬件监控常驻条，面向单屏或多屏办公
 TaskbarMonitor/
 ├── Directory.Build.props            # 统一版本、严格警告与确定性构建配置
 ├── TaskbarMonitor.sln               # 解决方案文件
-├── scripts/publish.ps1              # 一键测试与 Release 打包脚本
+├── assets/
+│   ├── logo.svg                     # 棱镜芯片矢量 Logo 源文件
+│   └── app.ico                      # 8 尺寸多帧高清图标（嵌入 EXE 与托盘）
+├── scripts/
+│   ├── generate-icon.ps1            # 矢量图标生成脚本
+│   ├── install-deps.cmd             # 新机依赖（PawnIO 与 .NET 10）一键安装
+│   └── publish.ps1                  # 一键测试与 Release 便携包打包脚本
 ├── src/TaskbarMonitor/              # WPF 主程序
-│   ├── Formatting/                  # 显卡简称与指标格式化
+│   ├── Formatting/                  # 显卡简称、品牌色分类与指标格式化
 │   ├── Infrastructure/              # 滚动日志
 │   ├── Models/                      # 配置与快照模型
 │   ├── Sensors/                     # 电源态检测、NVML、LHM 采集与聚合
-│   ├── Taskbar/                     # Win32 互操作、任务栏追踪与计划任务自启
-│   └── UI/                          # 左下角常驻条窗口
+│   ├── Taskbar/                     # Win32 互操作、任务栏追踪、原生菜单与计划任务自启
+│   └── UI/                          # 左下角样式 4 等宽常驻条窗口
 └── tests/TaskbarMonitor.Tests/      # xUnit 单元测试
 ```
 

@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Threading;
 using TaskbarMonitor.Infrastructure;
@@ -20,14 +20,17 @@ namespace TaskbarMonitor;
     Justification = "WPF Application 生命周期由框架托管，所有可释放字段统一在 OnExit 中释放")]
 public partial class App : Application
 {
+    private static readonly int[] RefreshIntervalsMs = [1000, 2000, 3000];
+    private static readonly int[] TempThresholdsC = [75, 80, 85, 90];
+
     private Mutex? _singleInstanceMutex;
     private AppConfig _config = null!;
     private HardwareMonitorService _monitorService = null!;
     private TaskbarTracker _taskbarTracker = null!;
+    private NativeContextMenu _nativeMenu = null!;
     private OverlayBarWindow _overlayWindow = null!;
     private WinForms.NotifyIcon _trayIcon = null!;
-    private WinForms.ContextMenuStrip _sharedMenu = null!;
-    private Icon? _generatedIcon;
+    private Icon? _appIcon;
 
     private CancellationTokenSource? _pollingCts;
     private HardwareSnapshot? _latestSnapshot;
@@ -36,6 +39,7 @@ public partial class App : Application
     {
         base.OnStartup(e);
         RegisterGlobalExceptionHandlers();
+        NativeContextMenu.EnableSystemThemeMenus();
 
         // 单实例互斥，避免重复启动产生重叠浮窗
         _singleInstanceMutex = new Mutex(true, @"Local\TaskbarMonitor_SingleInstance_v1", out bool createdNew);
@@ -51,23 +55,29 @@ public partial class App : Application
         _config = AppConfig.Load();
         _monitorService = new HardwareMonitorService();
         _taskbarTracker = new TaskbarTracker();
+        _nativeMenu = new NativeContextMenu();
 
-        _sharedMenu = new WinForms.ContextMenuStrip();
-        _sharedMenu.Opening += (_, _) => RebuildMenuItems();
-
-        _generatedIcon = CreateTrayIcon();
+        _appIcon = LoadEmbeddedAppIcon();
         _trayIcon = new WinForms.NotifyIcon
         {
-            Icon = _generatedIcon,
+            Icon = _appIcon,
             Text = "TaskbarMonitor 硬件监控",
-            Visible = true,
-            ContextMenuStrip = _sharedMenu
+            Visible = true
+        };
+        // 托盘右键同样走 Win32 原生弹出菜单，与常驻条右键视觉和选项 100% 统一
+        _trayIcon.MouseUp += (_, args) =>
+        {
+            if (args.Button == WinForms.MouseButtons.Right)
+            {
+                ShowNativeMenuAt(WinForms.Cursor.Position);
+            }
         };
 
-        _overlayWindow = new OverlayBarWindow(_config, ShowSharedMenuAt, RestoreTrayIconAfterExplorerRestart);
+        _overlayWindow = new OverlayBarWindow(_config, ShowNativeMenuAt, RestoreAfterExplorerRestart);
         _overlayWindow.Show();
 
         _taskbarTracker.EnvironmentChanged += OnEnvironmentChanged;
+        _taskbarTracker.TaskbarZOrderPossiblyChanged += OnTaskbarZOrderPossiblyChanged;
         _taskbarTracker.StartTracking();
 
         _pollingCts = new CancellationTokenSource();
@@ -97,9 +107,10 @@ public partial class App : Application
         };
     }
 
-    private void RestoreTrayIconAfterExplorerRestart()
+    private void RestoreAfterExplorerRestart()
     {
-        AppLogger.Info("检测到 Explorer 重启（TaskbarCreated），正在恢复托盘图标与任务栏贴合");
+        AppLogger.Info("检测到 Explorer 重启（TaskbarCreated），正在恢复托盘图标、任务栏贴合与事件钩子");
+        _taskbarTracker.EnsureExplorerHookAttached();
         _trayIcon.Visible = false;
         _trayIcon.Visible = true;
     }
@@ -107,6 +118,11 @@ public partial class App : Application
     private void OnEnvironmentChanged()
     {
         Dispatcher.BeginInvoke(() => _overlayWindow.RefreshThemeAndPosition(), DispatcherPriority.Background);
+    }
+
+    private void OnTaskbarZOrderPossiblyChanged()
+    {
+        Dispatcher.BeginInvoke(() => _overlayWindow.HandleTaskbarZOrderSignal(), DispatcherPriority.Send);
     }
 
     private async Task RunPollingLoopAsync(CancellationToken ct)
@@ -121,7 +137,11 @@ public partial class App : Application
                 _latestSnapshot = snapshot;
 
                 await Dispatcher.InvokeAsync(
-                    () => _overlayWindow.UpdateSnapshot(snapshot),
+                    () =>
+                    {
+                        _taskbarTracker.EnsureExplorerHookAttached();
+                        _overlayWindow.UpdateSnapshot(snapshot);
+                    },
                     DispatcherPriority.Normal,
                     ct);
 
@@ -141,179 +161,125 @@ public partial class App : Application
         }
     }
 
-    private void ShowSharedMenuAt(System.Drawing.Point screenPoint)
+    private void ShowNativeMenuAt(System.Drawing.Point screenPoint)
     {
-        // 透明浮窗带 WS_EX_NOACTIVATE，显式将菜单句柄置为前台以确保点击外部时自动收起
-        RebuildMenuItems();
-        _sharedMenu.Show(screenPoint);
-        if (_sharedMenu.IsHandleCreated)
-        {
-            NativeMethods.SetForegroundWindow(_sharedMenu.Handle);
-        }
+        _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
     }
 
-    /// <summary>
-    /// 常驻条右键与系统托盘右键共用同一套动态菜单，确保配置项始终同步
-    /// </summary>
-    private void RebuildMenuItems()
+    private void BuildNativeMenu(NativeContextMenu.MenuBuilder menu)
     {
-        _sharedMenu.Items.Clear();
-
         // 1. 显示设备
-        var devicesMenu = new WinForms.ToolStripMenuItem("显示设备");
-        var cpuItem = new WinForms.ToolStripMenuItem("CPU")
+        menu.AddSubMenu("显示设备", sub =>
         {
-            Checked = _config.ShowCpu,
-            CheckOnClick = false
-        };
-        cpuItem.Click += (_, _) =>
-        {
-            _config.ShowCpu = !_config.ShowCpu;
-            _config.Save();
-            _overlayWindow.RerenderCurrent();
-        };
-        devicesMenu.DropDownItems.Add(cpuItem);
-
-        var knownGpus = _latestSnapshot?.Gpus ?? [];
-        if (knownGpus.Count > 0)
-        {
-            devicesMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
-            foreach (var gpu in knownGpus)
+            sub.AddItem("CPU", () =>
             {
-                string gpuId = gpu.Id;
-                var gpuItem = new WinForms.ToolStripMenuItem($"{gpu.ShortName}（{gpu.FullName}）")
-                {
-                    Checked = !_config.HiddenGpuIds.Contains(gpuId),
-                    CheckOnClick = false
-                };
-                gpuItem.Click += (_, _) =>
-                {
-                    if (!_config.HiddenGpuIds.Add(gpuId))
-                    {
-                        _config.HiddenGpuIds.Remove(gpuId);
-                    }
-                    _config.Save();
-                    _overlayWindow.RerenderCurrent();
-                };
-                devicesMenu.DropDownItems.Add(gpuItem);
-            }
-        }
-        _sharedMenu.Items.Add(devicesMenu);
-
-        // 2. 刷新间隔
-        var intervalMenu = new WinForms.ToolStripMenuItem("刷新频率");
-        foreach (int ms in new[] { 1000, 2000, 3000 })
-        {
-            var item = new WinForms.ToolStripMenuItem($"{ms / 1000} 秒")
-            {
-                Checked = _config.RefreshIntervalMs == ms
-            };
-            item.Click += (_, _) =>
-            {
-                _config.RefreshIntervalMs = ms;
-                _config.Save();
-            };
-            intervalMenu.DropDownItems.Add(item);
-        }
-        _sharedMenu.Items.Add(intervalMenu);
-
-        // 3. 高温提醒阈值
-        var tempMenu = new WinForms.ToolStripMenuItem("高温提醒阈值");
-        foreach (int threshold in new[] { 75, 80, 85, 90 })
-        {
-            var item = new WinForms.ToolStripMenuItem($"{threshold}°C")
-            {
-                Checked = _config.HighTempThresholdC == threshold
-            };
-            item.Click += (_, _) =>
-            {
-                _config.HighTempThresholdC = threshold;
+                _config.ShowCpu = !_config.ShowCpu;
                 _config.Save();
                 _overlayWindow.RerenderCurrent();
-            };
-            tempMenu.DropDownItems.Add(item);
-        }
-        _sharedMenu.Items.Add(tempMenu);
+            }, isChecked: _config.ShowCpu);
+
+            var knownGpus = _latestSnapshot?.Gpus ?? [];
+            if (knownGpus.Count > 0)
+            {
+                sub.AddSeparator();
+                foreach (var gpu in knownGpus)
+                {
+                    string gpuId = gpu.Id;
+                    sub.AddItem($"{gpu.ShortName}（{gpu.FullName}）", () =>
+                    {
+                        if (!_config.HiddenGpuIds.Add(gpuId))
+                        {
+                            _config.HiddenGpuIds.Remove(gpuId);
+                        }
+                        _config.Save();
+                        _overlayWindow.RerenderCurrent();
+                    }, isChecked: !_config.HiddenGpuIds.Contains(gpuId));
+                }
+            }
+        });
+
+        // 2. 刷新频率
+        menu.AddSubMenu("刷新频率", sub =>
+        {
+            foreach (int ms in RefreshIntervalsMs)
+            {
+                int interval = ms;
+                sub.AddItem($"{interval / 1000} 秒", () =>
+                {
+                    _config.RefreshIntervalMs = interval;
+                    _config.Save();
+                }, isChecked: _config.RefreshIntervalMs == interval);
+            }
+        });
+
+        // 3. 高温提醒阈值
+        menu.AddSubMenu("高温提醒阈值", sub =>
+        {
+            foreach (int threshold in TempThresholdsC)
+            {
+                int t = threshold;
+                sub.AddItem($"{t}°C", () =>
+                {
+                    _config.HighTempThresholdC = t;
+                    _config.Save();
+                    _overlayWindow.RerenderCurrent();
+                }, isChecked: _config.HighTempThresholdC == t);
+            }
+        });
 
         // 4. 显示屏幕
-        var monitorMenu = new WinForms.ToolStripMenuItem("显示屏幕");
-        var primaryAuto = new WinForms.ToolStripMenuItem("自动跟随主显示器")
+        menu.AddSubMenu("显示屏幕", sub =>
         {
-            Checked = string.IsNullOrWhiteSpace(_config.TargetMonitorDeviceName)
-        };
-        primaryAuto.Click += (_, _) =>
-        {
-            _config.TargetMonitorDeviceName = null;
-            _config.HorizontalOffsetDip = 8;
-            _config.Save();
-            _overlayWindow.RefreshThemeAndPosition();
-        };
-        monitorMenu.DropDownItems.Add(primaryAuto);
-
-        var taskbars = TaskbarTracker.EnumerateTaskbars();
-        if (taskbars.Count > 0)
-        {
-            monitorMenu.DropDownItems.Add(new WinForms.ToolStripSeparator());
-            foreach (var tb in taskbars)
+            sub.AddItem("自动跟随主显示器", () =>
             {
-                string devName = tb.DeviceName;
-                var monItem = new WinForms.ToolStripMenuItem(tb.DisplayLabel)
+                _config.TargetMonitorDeviceName = null;
+                _config.HorizontalOffsetDip = 8;
+                _config.Save();
+                _overlayWindow.RefreshThemeAndPosition();
+            }, isChecked: string.IsNullOrWhiteSpace(_config.TargetMonitorDeviceName));
+
+            var taskbars = TaskbarTracker.EnumerateTaskbars();
+            if (taskbars.Count > 0)
+            {
+                sub.AddSeparator();
+                foreach (var tb in taskbars)
                 {
-                    Checked = string.Equals(_config.TargetMonitorDeviceName, devName, StringComparison.OrdinalIgnoreCase)
-                };
-                monItem.Click += (_, _) =>
-                {
-                    _config.TargetMonitorDeviceName = devName;
-                    _config.HorizontalOffsetDip = 8;
-                    _config.Save();
-                    _overlayWindow.RefreshThemeAndPosition();
-                };
-                monitorMenu.DropDownItems.Add(monItem);
+                    string devName = tb.DeviceName;
+                    sub.AddItem(tb.DisplayLabel, () =>
+                    {
+                        _config.TargetMonitorDeviceName = devName;
+                        _config.HorizontalOffsetDip = 8;
+                        _config.Save();
+                        _overlayWindow.RefreshThemeAndPosition();
+                    }, isChecked: string.Equals(_config.TargetMonitorDeviceName, devName, StringComparison.OrdinalIgnoreCase));
+                }
             }
-        }
-        _sharedMenu.Items.Add(monitorMenu);
+        });
 
-        _sharedMenu.Items.Add(new WinForms.ToolStripSeparator());
+        menu.AddSeparator();
 
-        // 5. 位置控制
-        var lockPosItem = new WinForms.ToolStripMenuItem("锁定位置（取消后可左键左右拖动）")
-        {
-            Checked = _config.LockPosition
-        };
-        lockPosItem.Click += (_, _) =>
+        // 5. 位置与行为
+        menu.AddItem("锁定位置（取消后可左键左右拖动）", () =>
         {
             _config.LockPosition = !_config.LockPosition;
             _config.Save();
-        };
-        _sharedMenu.Items.Add(lockPosItem);
+        }, isChecked: _config.LockPosition);
 
-        var resetPosItem = new WinForms.ToolStripMenuItem("重置到左下角");
-        resetPosItem.Click += (_, _) =>
+        menu.AddItem("重置到左下角", () =>
         {
             _config.HorizontalOffsetDip = 8;
             _config.Save();
             _overlayWindow.RefreshThemeAndPosition();
-        };
-        _sharedMenu.Items.Add(resetPosItem);
+        });
 
-        var hideFsItem = new WinForms.ToolStripMenuItem("全屏时自动隐藏")
-        {
-            Checked = _config.HideOnFullscreen
-        };
-        hideFsItem.Click += (_, _) =>
+        menu.AddItem("全屏时自动隐藏", () =>
         {
             _config.HideOnFullscreen = !_config.HideOnFullscreen;
             _config.Save();
             _overlayWindow.RefreshThemeAndPosition();
-        };
-        _sharedMenu.Items.Add(hideFsItem);
+        }, isChecked: _config.HideOnFullscreen);
 
-        // 6. 开机静默自启
-        var startupItem = new WinForms.ToolStripMenuItem("开机静默自启")
-        {
-            Checked = StartupManager.IsEnabled()
-        };
-        startupItem.Click += (_, _) =>
+        menu.AddItem("开机静默自启", () =>
         {
             bool target = !StartupManager.IsEnabled();
             if (!StartupManager.SetEnabled(target, out string err))
@@ -321,14 +287,12 @@ public partial class App : Application
                 MessageBox.Show($"设置开机自启失败：{err}", "TaskbarMonitor",
                     MessageBoxButton.OK, MessageBoxImage.Warning);
             }
-        };
-        _sharedMenu.Items.Add(startupItem);
+        }, isChecked: StartupManager.IsEnabled());
 
-        _sharedMenu.Items.Add(new WinForms.ToolStripSeparator());
+        menu.AddSeparator();
 
-        // 7. 诊断与日志
-        var diagItem = new WinForms.ToolStripMenuItem("传感器与驱动状态");
-        diagItem.Click += (_, _) =>
+        // 6. 诊断与退出
+        menu.AddItem("传感器与驱动状态", () =>
         {
             string info = _latestSnapshot?.DiagnosticSummary ?? "正在初始化采集服务，请稍候重试。";
             if (!_monitorService.IsPawnIoInstalled)
@@ -336,11 +300,9 @@ public partial class App : Application
                 info += "\n\n提示：当前系统未检测到 PawnIO 驱动，请运行 winget install -e --id namazso.PawnIO 安装后重启本程序。";
             }
             MessageBox.Show(info, "TaskbarMonitor 传感器状态", MessageBoxButton.OK, MessageBoxImage.Information);
-        };
-        _sharedMenu.Items.Add(diagItem);
+        });
 
-        var openLogDirItem = new WinForms.ToolStripMenuItem("打开日志目录");
-        openLogDirItem.Click += (_, _) =>
+        menu.AddItem("打开日志目录", () =>
         {
             try
             {
@@ -351,39 +313,37 @@ public partial class App : Application
             {
                 AppLogger.Warn("打开日志目录失败", ex);
             }
-        };
-        _sharedMenu.Items.Add(openLogDirItem);
+        });
 
-        // 8. 退出
-        var exitItem = new WinForms.ToolStripMenuItem("退出");
-        exitItem.Click += (_, _) => Shutdown();
-        _sharedMenu.Items.Add(exitItem);
+        menu.AddSeparator();
+        menu.AddItem("退出", Shutdown);
     }
 
-    private static Icon CreateTrayIcon()
+    /// <summary>
+    /// 从程序集内嵌资源加载棱镜芯片多尺寸图标，与 exe 文件图标保持单一真相源
+    /// </summary>
+    private static Icon LoadEmbeddedAppIcon()
     {
-        using var bmp = new Bitmap(32, 32);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.Clear(System.Drawing.Color.Transparent);
-
-        using var bgBrush = new SolidBrush(System.Drawing.Color.FromArgb(255, 32, 120, 214));
-        using var pen = new Pen(System.Drawing.Color.White, 2.2f);
-        g.FillRectangle(bgBrush, 5, 5, 22, 22);
-        g.DrawRectangle(pen, 9, 9, 14, 14);
-        using var coreBrush = new SolidBrush(System.Drawing.Color.White);
-        g.FillRectangle(coreBrush, 13, 13, 6, 6);
-
-        IntPtr hIcon = bmp.GetHicon();
         try
         {
-            using var temp = Icon.FromHandle(hIcon);
-            return (Icon)temp.Clone();
+            using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TaskbarMonitor.app.ico");
+            if (stream is not null)
+            {
+                return new Icon(stream, new System.Drawing.Size(32, 32));
+            }
         }
-        finally
+        catch (Exception ex)
         {
-            NativeMethods.DestroyIcon(hIcon);
+            AppLogger.Warn("加载内嵌 app.ico 失败，尝试回退可执行文件图标", ex);
         }
+
+        if (!string.IsNullOrEmpty(Environment.ProcessPath))
+        {
+            var extracted = Icon.ExtractAssociatedIcon(Environment.ProcessPath);
+            if (extracted is not null) return extracted;
+        }
+
+        return SystemIcons.Application;
     }
 
     protected override void OnExit(ExitEventArgs e)
@@ -395,14 +355,14 @@ public partial class App : Application
 
         _taskbarTracker?.Dispose();
         _monitorService?.Dispose();
+        _nativeMenu?.Dispose();
 
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;
             _trayIcon.Dispose();
         }
-        _sharedMenu?.Dispose();
-        _generatedIcon?.Dispose();
+        _appIcon?.Dispose();
 
         try
         {

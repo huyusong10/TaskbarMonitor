@@ -1,0 +1,26 @@
+<svg width="256" height="256" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bgGrad" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2B8CFF"/>
+      <stop offset="55%" stop-color="#1463E8"/>
+      <stop offset="100%" stop-color="#0B3B99"/>
+    </linearGradient>
+    <linearGradient id="sheenGrad" x1="8" y1="6" x2="40" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <!-- Fluent 蓝青渐变圆角方盾底 -->
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="url(#bgGrad)"/>
+  <rect x="4.75" y="4.75" width="54.5" height="54.5" rx="13.25" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5"/>
+  <!-- 顶部柔和微光面 -->
+  <path d="M18 4H46C53.732 4 60 10.268 60 18V28C45 22 25 26 4 36V18C4 10.268 10.268 4 18 4Z" fill="url(#sheenGrad)"/>
+  <!-- 四侧芯片短引脚 -->
+  <path d="M23 11.5V16M32 11.5V16M41 11.5V16M23 48V52.5M32 48V52.5M41 48V52.5M11.5 23H16M11.5 32H16M11.5 41H16M48 23H52.5M48 32H52.5M48 41H52.5" stroke="#B8DCFF" stroke-width="2.7" stroke-linecap="round"/>
+  <!-- 芯片核心外框 -->
+  <rect x="17" y="17" width="30" height="30" rx="7" fill="#0B245C" fill-opacity="0.48" stroke="#FFFFFF" stroke-width="2.6"/>
+  <!-- 翡翠绿监控脉搏折线 -->
+  <path d="M21.5 33H26.5L29.5 25L34 39L37.5 30.5H42.5" stroke="#5BF0B5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- 右上角实时状态绿灯 -->
+  <circle cx="49" cy="15" r="4.6" fill="#2EE59D" stroke="#0E44AD" stroke-width="2"/>
+</svg>

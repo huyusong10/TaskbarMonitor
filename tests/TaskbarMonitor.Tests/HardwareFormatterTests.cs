@@ -1,4 +1,5 @@
 using TaskbarMonitor.Formatting;
+using TaskbarMonitor.Models;
 using Xunit;
 
 namespace TaskbarMonitor.Tests;
@@ -77,5 +78,19 @@ public sealed class HardwareFormatterTests
     public void FormatLoad_ClampsToZeroThroughHundred(float? input, string expected)
     {
         Assert.Equal(expected, HardwareFormatter.FormatLoad(input));
+    }
+
+    [Fact]
+    public void GetAccentKind_ClassifiesCpuIntelAndDiscreteGpu()
+    {
+        var cpu = new DeviceMetrics("cpu:0", "CPU", "Intel Core i9-14900K", false, 50, 40, 5400, 10);
+        var intelGpu = new DeviceMetrics("gpu:1", "UHD770", "Intel(R) UHD Graphics 770", true, null, 0, null, 0, true);
+        var arcGpu = new DeviceMetrics("gpu:2", "Arc", "Intel(R) Arc(TM) Graphics", true, 46, 4.2f, 800, 8);
+        var nvGpu = new DeviceMetrics("gpu:3", "5060Ti", "NVIDIA GeForce RTX 5060 Ti", true, 34, 15, 1700, 5);
+
+        Assert.Equal(DeviceAccentKind.Cpu, HardwareFormatter.GetAccentKind(cpu));
+        Assert.Equal(DeviceAccentKind.IntelGpu, HardwareFormatter.GetAccentKind(intelGpu));
+        Assert.Equal(DeviceAccentKind.IntelGpu, HardwareFormatter.GetAccentKind(arcGpu));
+        Assert.Equal(DeviceAccentKind.DiscreteGpu, HardwareFormatter.GetAccentKind(nvGpu));
     }
 }
