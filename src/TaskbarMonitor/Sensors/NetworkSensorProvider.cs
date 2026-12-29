@@ -5,12 +5,12 @@ using TaskbarMonitor.Models;
 namespace TaskbarMonitor.Sensors;
 
 /// <summary>
-/// 实时网速采集器（三级精准过滤与降级）：
-/// 1. 优先仅统计“配置了默认网关”的真实物理网卡，彻底规避企业安全过滤驱动（如 WFP/QoS/Tnfcap/TPacket）、WAN Miniport 与 TUN 代理导致的流量翻倍；
-/// 2. 无默认网关的纯内网环境降级为所有非虚拟物理网卡；
-/// 3. 纯虚拟机无物理网卡时降级为有网关或非过滤驱动的在线非回环接口。
+/// 实时网速采集器（三级精准过滤 + 网卡列表缓存）：
+/// 1. 仅在首次、每 10 个周期或收到系统网络变更事件时重新扫描全机网卡与默认网关；
+/// 2. 平时每秒快路径直接对缓存的目标物理网卡读统计字节，大幅降低枚举与 GC 开销；
+/// 3. 过滤 NDIS LWF 过滤层（-000x）与虚拟/TUN 网卡防流量翻倍，无物理网卡时自动逐级降级。
 /// </summary>
-internal sealed class NetworkSensorProvider
+internal sealed class NetworkSensorProvider : IDisposable
 {
     private static readonly string[] ExcludedKeywords =
     [
@@ -20,57 +20,47 @@ internal sealed class NetworkSensorProvider
         "qos", "tnfcap", "tpacket", "teredo", "isatap", "bluetooth", "npcap", "loopback"
     ];
 
+    private List<NetworkInterface> _cachedTargets = [];
+    private string _cachedSummary = "无活动网络连接";
+    private bool _cachedIsFallback;
+    private string _targetSignature = string.Empty;
+    private volatile bool _needsRescan = true;
+
     private long _lastRxBytes;
     private long _lastTxBytes;
     private long _lastTimestamp;
     private bool _hasBaseline;
-    private string _lastTargetSignature = string.Empty;
 
-    public NetworkMetrics Sample()
+    public NetworkSensorProvider()
+    {
+        NetworkChange.NetworkAddressChanged += OnNetworkTopologyChanged;
+        NetworkChange.NetworkAvailabilityChanged += OnNetworkTopologyChanged;
+    }
+
+    private void OnNetworkTopologyChanged(object? sender, EventArgs e)
+    {
+        _needsRescan = true;
+    }
+
+    public NetworkMetrics Sample(bool forceRescan = false)
     {
         try
         {
-            var upAdapters = NetworkInterface.GetAllNetworkInterfaces()
-                .Where(n => n.OperationalStatus == OperationalStatus.Up &&
-                            n.NetworkInterfaceType is not NetworkInterfaceType.Loopback
-                                                  and not NetworkInterfaceType.Tunnel)
-                .ToList();
-
-            var physicalAll = upAdapters.Where(IsLikelyPhysicalAdapter).ToList();
-            var physicalWithGateway = physicalAll.Where(HasGateway).ToList();
-
-            List<NetworkInterface> targets;
-            bool isFallback = false;
-
-            if (physicalWithGateway.Count > 0)
+            if (_needsRescan || forceRescan)
             {
-                targets = physicalWithGateway;
-            }
-            else if (physicalAll.Count > 0)
-            {
-                targets = physicalAll;
-            }
-            else
-            {
-                // 纯虚拟环境降级：优先有网关且非驱动过滤层的接口
-                var nonFilter = upAdapters.Where(n => !HasFilterDriverSuffix(n)).ToList();
-                var withGw = nonFilter.Where(HasGateway).ToList();
-                targets = withGw.Count > 0 ? withGw : nonFilter;
-                isFallback = targets.Count > 0;
+                RescanTargets();
             }
 
-            if (targets.Count == 0)
+            if (_cachedTargets.Count == 0)
             {
                 _hasBaseline = false;
-                _lastTargetSignature = string.Empty;
                 return new NetworkMetrics(0, 0, "无活动网络连接", IsFallbackVirtual: false);
             }
 
-            string targetSig = string.Join('|', targets.Select(t => t.Id));
-
             long totalRx = 0;
             long totalTx = 0;
-            foreach (var nic in targets)
+            bool readFailed = false;
+            foreach (var nic in _cachedTargets)
             {
                 try
                 {
@@ -80,15 +70,20 @@ internal sealed class NetworkSensorProvider
                 }
                 catch
                 {
-                    // 忽略瞬时断开的单个网卡
+                    readFailed = true;
                 }
+            }
+
+            if (readFailed)
+            {
+                _needsRescan = true;
             }
 
             long now = Stopwatch.GetTimestamp();
             double rxRate = 0;
             double txRate = 0;
 
-            if (_hasBaseline && targetSig == _lastTargetSignature && totalRx >= _lastRxBytes && totalTx >= _lastTxBytes)
+            if (_hasBaseline && totalRx >= _lastRxBytes && totalTx >= _lastTxBytes)
             {
                 double elapsedSec = (now - _lastTimestamp) / (double)Stopwatch.Frequency;
                 if (elapsedSec >= 0.1)
@@ -101,19 +96,65 @@ internal sealed class NetworkSensorProvider
             _lastRxBytes = totalRx;
             _lastTxBytes = totalTx;
             _lastTimestamp = now;
-            _lastTargetSignature = targetSig;
             _hasBaseline = true;
 
-            string summary = targets.Count == 1
-                ? targets[0].Name
-                : $"{targets[0].Name} 等 {targets.Count} 块网卡";
-
-            return new NetworkMetrics(rxRate, txRate, summary, isFallback);
+            return new NetworkMetrics(rxRate, txRate, _cachedSummary, _cachedIsFallback);
         }
         catch
         {
+            _needsRescan = true;
             return new NetworkMetrics(0, 0, "网络状态暂不可用", IsFallbackVirtual: false);
         }
+    }
+
+    private void RescanTargets()
+    {
+        _needsRescan = false;
+
+        var upAdapters = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                        n.NetworkInterfaceType is not NetworkInterfaceType.Loopback
+                                              and not NetworkInterfaceType.Tunnel)
+            .ToList();
+
+        var physicalAll = upAdapters.Where(IsLikelyPhysicalAdapter).ToList();
+        var physicalWithGateway = physicalAll.Where(HasGateway).ToList();
+
+        List<NetworkInterface> targets;
+        bool isFallback = false;
+
+        if (physicalWithGateway.Count > 0)
+        {
+            targets = physicalWithGateway;
+        }
+        else if (physicalAll.Count > 0)
+        {
+            targets = physicalAll;
+        }
+        else
+        {
+            var nonFilter = upAdapters.Where(n => !HasFilterDriverSuffix(n)).ToList();
+            var withGw = nonFilter.Where(HasGateway).ToList();
+            targets = withGw.Count > 0 ? withGw : nonFilter;
+            isFallback = targets.Count > 0;
+        }
+
+        string newSig = string.Join('|', targets.Select(t => t.Id));
+        if (newSig != _targetSignature)
+        {
+            // 网卡集合发生变化时重置基线，防止跨网卡切换出现虚假尖峰
+            _hasBaseline = false;
+            _targetSignature = newSig;
+        }
+
+        _cachedTargets = targets;
+        _cachedIsFallback = isFallback;
+        _cachedSummary = targets.Count switch
+        {
+            0 => "无活动网络连接",
+            1 => targets[0].Name,
+            _ => $"{targets[0].Name} 等 {targets.Count} 块网卡"
+        };
     }
 
     private static bool HasGateway(NetworkInterface nic)
@@ -130,7 +171,6 @@ internal sealed class NetworkSensorProvider
 
     private static bool HasFilterDriverSuffix(NetworkInterface nic)
     {
-        // Windows 挂载在物理网卡上的 NDIS LWF 过滤层名称通常以 "-0000" 等四位序号结尾
         return nic.Name.Contains("-000", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -144,10 +184,7 @@ internal sealed class NetworkSensorProvider
             return false;
         }
 
-        if (HasFilterDriverSuffix(nic))
-        {
-            return false;
-        }
+        if (HasFilterDriverSuffix(nic)) return false;
 
         string combined = $"{nic.Name} {nic.Description}";
         foreach (string kw in ExcludedKeywords)
@@ -159,5 +196,11 @@ internal sealed class NetworkSensorProvider
         }
 
         return true;
+    }
+
+    public void Dispose()
+    {
+        NetworkChange.NetworkAddressChanged -= OnNetworkTopologyChanged;
+        NetworkChange.NetworkAvailabilityChanged -= OnNetworkTopologyChanged;
     }
 }

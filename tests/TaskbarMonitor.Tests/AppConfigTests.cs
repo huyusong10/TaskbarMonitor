@@ -24,6 +24,7 @@ public sealed class AppConfigTests : IDisposable
             ShowRam = false,
             ShowNet = false,
             DockAlignment = TaskbarDockAlignment.Right,
+            BarStyle = TaskbarBarStyle.Compact,
             RefreshIntervalMs = 2000,
             HighTempThresholdC = 85,
             HideOnFullscreen = false,
@@ -40,6 +41,7 @@ public sealed class AppConfigTests : IDisposable
         Assert.False(loaded.ShowRam);
         Assert.False(loaded.ShowNet);
         Assert.Equal(TaskbarDockAlignment.Right, loaded.DockAlignment);
+        Assert.Equal(TaskbarBarStyle.Compact, loaded.BarStyle);
         Assert.Equal(2000, loaded.RefreshIntervalMs);
         Assert.Equal(85, loaded.HighTempThresholdC);
         Assert.False(loaded.HideOnFullscreen);

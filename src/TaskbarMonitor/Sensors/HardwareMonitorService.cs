@@ -6,18 +6,31 @@ using TaskbarMonitor.Models;
 namespace TaskbarMonitor.Sensors;
 
 /// <summary>
-/// 统一硬件采集服务：按单一时钟周期汇总 CPU、内存、核显/独显、网速、电池与 60 点历史走势，
-/// 详情扩展字段仅在展开面板可见时按需读取，平时常驻保持最低开销。
+/// 统一硬件采集服务（单一主时钟 + 节拍分频）：
+/// - 每 1 拍：CPU 温功频载、活跃 GPU 四项、实时网速（快路径，零全量网卡扫描）
+/// - 每 2 拍：内存物理占用与提交页（首次与展开面板时立即采集）
+/// - 每 5 拍：笔记本电池与 WMI 充放电功率（仅展开面板时采集，避免 20~80ms WMI 高频抖动）
+/// - 每 10 拍：重扫物理显卡与网络接口列表缓存，感知外接显示器与网卡变更
+/// 单定时器集中唤醒，兼顾性能与 CPU C-State 节能，不引入多线程锁竞态。
 /// </summary>
 public sealed class HardwareMonitorService : IDisposable
 {
     private const int HistoryCapacity = 60;
+    private const int MemoryDivideTicks = 2;
+    private const int BatteryDivideTicks = 5;
+    private const int TopologyRescanTicks = 10;
 
+    private readonly DevicePowerMonitor _powerMonitor = new();
     private readonly LhmHardwareProvider _lhmProvider = new();
     private readonly NvidiaGpuProvider _nvidiaProvider = new();
     private readonly NetworkSensorProvider _networkProvider = new();
     private readonly Queue<TelemetryHistoryPoint> _history = new(HistoryCapacity);
     private readonly object _syncLock = new();
+
+    private long _tickIndex;
+    private MemoryMetrics? _cachedMemory;
+    private BatteryMetrics? _cachedBattery;
+    private long _lastBatteryTick = -BatteryDivideTicks;
     private bool _disposed;
 
     public bool IsPawnIoInstalled => _lhmProvider.IsPawnIoInstalled;
@@ -39,20 +52,37 @@ public sealed class HardwareMonitorService : IDisposable
                 return new HardwareSnapshot(null, null, [], null, null, [], false, DateTime.Now, "已释放");
             }
 
-            var adapters = DevicePowerMonitor.GetPhysicalDisplayAdapters();
+            long tick = _tickIndex++;
+            bool rescanTopology = tick == 0 || (tick % TopologyRescanTicks == 0);
+
+            // 快频（每 1 拍）：物理显卡电源态、CPU、GPU 与实时网速
+            var adapters = _powerMonitor.GetPhysicalDisplayAdapters(forceRescan: rescanTopology);
             var (cpu, nonNvidiaGpus) = _lhmProvider.Sample(adapters, includeDetails);
             var nvidiaGpus = _nvidiaProvider.Sample(adapters, includeDetails);
-            var memory = MemorySensorProvider.Sample();
-            var network = _networkProvider.Sample();
-            // 电池信息仅在详情面板展开时读取（台式机直接返回 null 零开销）
-            var battery = includeDetails ? BatterySensorProvider.Sample(includePowerRate: true) : null;
+            var network = _networkProvider.Sample(forceRescan: rescanTopology);
 
-            // 按核显在前、独显在后的固定阅读顺序排列，保证双 GPU 位置稳定不跳动
+            // 中频（每 2 拍，详情展开或首拍立即刷新）：内存物理占用与提交页
+            if (_cachedMemory is null || includeDetails || (tick % MemoryDivideTicks == 0))
+            {
+                _cachedMemory = MemorySensorProvider.Sample() ?? _cachedMemory;
+            }
+
+            // 低频（每 5 拍，且仅详情面板展开时采集）：笔记本电池与 WMI 功率
+            BatteryMetrics? battery = null;
+            if (includeDetails)
+            {
+                if (tick - _lastBatteryTick >= BatteryDivideTicks)
+                {
+                    _cachedBattery = BatterySensorProvider.Sample(includePowerRate: true);
+                    _lastBatteryTick = tick;
+                }
+                battery = _cachedBattery;
+            }
+
             var allGpus = new List<DeviceMetrics>(nonNvidiaGpus.Count + nvidiaGpus.Count);
             allGpus.AddRange(nonNvidiaGpus);
             allGpus.AddRange(nvidiaGpus);
 
-            // 记录轻量 60 秒温度功耗历史供展开折线图即开即看
             var primaryGpu = allGpus.LastOrDefault(g => !g.IsSleeping) ?? allGpus.LastOrDefault();
             if (_history.Count >= HistoryCapacity)
             {
@@ -65,10 +95,10 @@ public sealed class HardwareMonitorService : IDisposable
                 PrimaryGpuPowerW: primaryGpu?.PowerW));
 
             var historyCopy = _history.ToArray();
-            string diag = BuildDiagnosticSummary(adapters, cpu, memory, allGpus, network);
+            string diag = BuildDiagnosticSummary(adapters, cpu, _cachedMemory, allGpus, network);
             return new HardwareSnapshot(
                 Cpu: cpu,
-                Memory: memory,
+                Memory: _cachedMemory,
                 Gpus: allGpus,
                 Network: network,
                 Battery: battery,
@@ -134,6 +164,7 @@ public sealed class HardwareMonitorService : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _networkProvider.Dispose();
             _nvidiaProvider.Dispose();
             _lhmProvider.Dispose();
         }

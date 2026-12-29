@@ -334,7 +334,32 @@ public partial class App : Application
             });
         });
 
-        // 3. 刷新频率
+        // 3. 外观样式（标准仪表槽 / 醒目大字 / 极简窄栏）
+        menu.AddSubMenu("外观样式", sub =>
+        {
+            sub.AddItem("标准仪表槽（全项加进度条）", () =>
+            {
+                _config.BarStyle = TaskbarBarStyle.Standard;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.BarStyle == TaskbarBarStyle.Standard);
+
+            sub.AddItem("醒目大字（高对比无进度条）", () =>
+            {
+                _config.BarStyle = TaskbarBarStyle.HighContrast;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.BarStyle == TaskbarBarStyle.HighContrast);
+
+            sub.AddItem("极简窄栏（紧凑适配托盘左侧）", () =>
+            {
+                _config.BarStyle = TaskbarBarStyle.Compact;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.BarStyle == TaskbarBarStyle.Compact);
+        });
+
+        // 4. 刷新频率
         menu.AddSubMenu("刷新频率", sub =>
         {
             foreach (int ms in RefreshIntervalsMs)

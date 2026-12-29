@@ -22,7 +22,7 @@ flowchart LR
 
 - **模型与基础设施**（[AppConfig.cs](../src/TaskbarMonitor/Models/AppConfig.cs)、[HardwareSnapshot.cs](../src/TaskbarMonitor/Models/HardwareSnapshot.cs)、[AppLogger.cs](../src/TaskbarMonitor/Infrastructure/AppLogger.cs)）：定义不可变快照、配置原子写入（临时文件替换）与越界参数钳位，以及上限 512 KB 的零依赖本地滚动日志。
 - **格式化层**（[HardwareFormatter.cs](../src/TaskbarMonitor/Formatting/HardwareFormatter.cs)）：显卡型号压缩、硬件品牌色分类、温控分级与四类指标格式化（含数值与单位拆分）的单一真相源，与 UI 彻底解耦以便纯内存单元测试。
-- **采集层**（`src/TaskbarMonitor/Sensors/`）：通过 [HardwareMonitorService.cs](../src/TaskbarMonitor/Sensors/HardwareMonitorService.cs) 聚合多源硬件并维护 60 点环形历史；单源异常隔离不阻断其他列刷新。
+- **采集层**（`src/TaskbarMonitor/Sensors/`）：通过 [HardwareMonitorService.cs](../src/TaskbarMonitor/Sensors/HardwareMonitorService.cs) 采用“单一主时钟 + 节拍分频”调度（每 1 拍采 CPU/GPU/快路径网速、每 2 拍采内存、每 5 拍且仅展开面板时采电池 WMI、每 10 拍重扫物理显卡与物理网卡列表缓存），并维护 60 点环形历史；单源异常隔离不阻断其他列刷新。
 - **任务栏与系统壳层**（`src/TaskbarMonitor/Taskbar/`）：封装 Win32 任务栏追踪、右侧托盘左缘锚定、全屏避让、定向 Z-order 维护、Win32 原生右键菜单与任务计划程序静默提权自启。
 - **界面层**（`src/TaskbarMonitor/UI/`）：常驻条 [OverlayBarWindow.xaml.cs](../src/TaskbarMonitor/UI/OverlayBarWindow.xaml.cs) 负责高 DPI 物理像素定位与复用节点刷新；详情面板 [DetailPopoverWindow.xaml.cs](../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml.cs) 负责按需渲染扩展指标与走势图。
 
@@ -42,7 +42,7 @@ flowchart LR
 ## 窗口层级、停靠与生命周期
 
 - **物理像素精确定位**：常驻条通过 [TaskbarTracker.cs](../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs) 读取目标显示器任务栏句柄（主屏 `Shell_TrayWnd`、副屏 `Shell_SecondaryTrayWnd`）、有效 DPI 与托盘左缘（`TrayNotifyWnd` / `ClockButton`），直接以 `SetWindowPos` 写入物理坐标，规避跨 DPI 多屏下 WPF 逻辑坐标偏移。
-- **左右双锚点与固定槽宽**：靠左模式锚定任务栏左缘，靠右模式锚定托盘左缘并在 `SizeChanged` 时即时重算。各列按固定 DIP 锁死宽度（计算槽 118 DIP、内存槽 122 DIP、网速槽 68 DIP）并使用整数像素字号与同色系高不透明底面，硬件休眠切换与数值跳变均不引起宽度位移或文字发虚。
+- **左右双锚点、三套样式与固定槽宽**：靠左模式锚定任务栏左缘，靠右模式锚定托盘左缘并在 `SizeChanged` 时即时重算。内置三套共享数据快照的外观预设（标准仪表槽 `118/122/68 DIP`、醒目大字 `98/106/74 DIP`、极简窄栏 `68/68/62 DIP`），全部采用整数像素字号与同色系高不透明底面，硬件休眠切换与数值跳变均不引起宽度位移或文字发虚。
 - **层级保活与全屏避让**：常驻条带 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，仅针对当前显示器检测全屏覆盖，不误伤多屏另一侧。借助 `explorer.exe` 进程级事件钩子在缩略图预览抬升任务栏时定向回位，并监听 `TaskbarCreated` 在 Explorer 重启后自动重挂钩子与贴合（详规见[任务栏层级与悬浮](knowledge/taskbar-zorder-and-hover.md)）。
 - **零托盘与按需展开**：右键统一调用 Win32 原生菜单 [NativeContextMenu.cs](../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs)；左键点击唤起可激活的 `DetailPopoverWindow` 并立即补采一帧 `includeDetails: true` 扩展数据。无托盘状态下靠“禁止隐藏最后一项”与命名事件二次双击唤出保证永不失联（详规见[原生菜单与浮层焦点](knowledge/native-menu-and-popover-focus.md)）。
 - **开机静默提权自启**：[StartupManager.cs](../src/TaskbarMonitor/Taskbar/StartupManager.cs) 通过 `schtasks.exe` 导入计划任务 XML（`HighestAvailable`、`DisallowStartIfOnBatteries=false`、`StopIfGoingOnBatteries=false`、`ExecutionTimeLimit=PT0S`、登录后延迟 5 秒），兼顾笔记本电池启动与无 UAC 静默自启。

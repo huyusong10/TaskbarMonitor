@@ -21,15 +21,22 @@ public partial class OverlayBarWindow : Window
 {
     private const int WM_LBUTTONUP = 0x0202;
 
-    // 严格等宽紧凑规格（全部使用整数像素字号 12/11/10/9 对齐 96 DPI 物理像素网格）：
-    // CPU / GPU 槽固定 118 DIP（第一行 44+37+37，第二行 33+55+30），活跃与休眠切换 0 像素宽变；
-    // RAM 槽固定 122 DIP（第一行 36+52+34，第二行 62+60）；
-    // NET 槽固定 68 DIP（两行 12+56）。
-    private const double ComputeSlotWidthDip = 118.0;
-    private const double ComputeBarTrackDip = 49.0;
-    private const double MemorySlotWidthDip = 122.0;
-    private const double MemoryBarTrackDip = 56.0;
-    private const double NetworkSlotWidthDip = 68.0;
+    // 样式 1（Standard 标准仪表槽）：计算 118、内存 122、网速 68 DIP
+    private const double StdComputeWidthDip = 118.0;
+    private const double StdComputeBarDip = 49.0;
+    private const double StdMemoryWidthDip = 122.0;
+    private const double StdMemoryBarDip = 56.0;
+    private const double StdNetworkWidthDip = 68.0;
+
+    // 样式 2（HighContrast 醒目大字）：去进度条，空间全给 13/12/11 粗体大字
+    private const double HighComputeWidthDip = 98.0;
+    private const double HighMemoryWidthDip = 106.0;
+    private const double HighNetworkWidthDip = 74.0;
+
+    // 样式 3（Compact 极简窄栏）：总宽压缩近半，适配系统托盘左侧与高缩放笔记本
+    private const double CompactComputeWidthDip = 68.0;
+    private const double CompactMemoryWidthDip = 68.0;
+    private const double CompactNetworkWidthDip = 62.0;
 
     private readonly AppConfig _config;
     private readonly Action<System.Drawing.Point> _showContextMenu;
@@ -81,83 +88,82 @@ public partial class OverlayBarWindow : Window
         AccentPair SleepAccent)
     {
         public static readonly ThemePalette Light = new(
-            // 高不透明度（约 88%）同色系冷蓝白底：色相贴合 Win11 浅色任务栏不刺白，同时保证分层窗文字锐利不发虚
-            DockBackground: CreateVerticalGradient(0xDE, 0xEC, 0xF2, 0xFA, 0xE6, 0xE3, 0xEC, 0xF7),
-            DockBorderBrush: CreateBrush(0x1B, 0x0F, 0x17, 0x2A),
-            PrimaryText: CreateBrush(0xFF, 0x0B, 0x12, 0x20),
-            SecondaryText: CreateBrush(0xFF, 0x33, 0x41, 0x55),
-            UnitText: CreateBrush(0xFF, 0x4B, 0x5A, 0x70),
-            MutedText: CreateBrush(0xFF, 0x5E, 0x6D, 0x82),
-            SeparatorBrush: CreateBrush(0x1B, 0x0F, 0x17, 0x2A),
-            TrackBackground: CreateBrush(0x1E, 0x0F, 0x17, 0x2A),
+            // 高不透明度（约 88%）同色系冷蓝白底：色相贴合 Win11 浅色任务栏不刺白，文字纯黑锐利不发虚
+            DockBackground: CreateVerticalGradient(0xDF, 0xEC, 0xF2, 0xFA, 0xE8, 0xE3, 0xEC, 0xF7),
+            DockBorderBrush: CreateBrush(0x1D, 0x0F, 0x17, 0x2A),
+            PrimaryText: CreateBrush(0xFF, 0x00, 0x00, 0x00),
+            SecondaryText: CreateBrush(0xFF, 0x28, 0x35, 0x48),
+            UnitText: CreateBrush(0xFF, 0x47, 0x55, 0x69),
+            MutedText: CreateBrush(0xFF, 0x5C, 0x6B, 0x80),
+            SeparatorBrush: CreateBrush(0x1C, 0x0F, 0x17, 0x2A),
+            TrackBackground: CreateBrush(0x20, 0x0F, 0x17, 0x2A),
             WarnText: CreateBrush(0xFF, 0xC8, 0x5A, 0x00),
             DangerText: CreateBrush(0xFF, 0xCC, 0x1C, 0x24),
-            NetDownAccent: CreateBrush(0xFF, 0x0E, 0x8A, 0x45),
-            NetUpAccent: CreateBrush(0xFF, 0xC8, 0x62, 0x0A),
+            NetDownAccent: CreateBrush(0xFF, 0x0A, 0x80, 0x3F),
+            NetUpAccent: CreateBrush(0xFF, 0xC2, 0x59, 0x08),
             CpuAccent: new AccentPair(
-                CreateBrush(0x22, 0x25, 0x63, 0xEB),
-                CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
+                CreateBrush(0x26, 0x25, 0x63, 0xEB),
+                CreateBrush(0xFF, 0x1A, 0x46, 0xC8),
                 CreateBrush(0xFF, 0x25, 0x63, 0xEB),
-                CreateBrush(0x4D, 0x25, 0x63, 0xEB)),
+                CreateBrush(0x50, 0x25, 0x63, 0xEB)),
             MemoryAccent: new AccentPair(
-                CreateBrush(0x20, 0x7C, 0x3A, 0xED),
-                CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
+                CreateBrush(0x24, 0x7C, 0x3A, 0xED),
+                CreateBrush(0xFF, 0x66, 0x22, 0xCC),
                 CreateBrush(0xFF, 0x7C, 0x3A, 0xED),
-                CreateBrush(0x55, 0x7C, 0x3A, 0xED)),
+                CreateBrush(0x58, 0x7C, 0x3A, 0xED)),
             IntelGpuAccent: new AccentPair(
-                CreateBrush(0x22, 0x02, 0x84, 0xC7),
-                CreateBrush(0xFF, 0x03, 0x69, 0xA1),
+                CreateBrush(0x26, 0x02, 0x84, 0xC7),
+                CreateBrush(0xFF, 0x02, 0x60, 0x94),
                 CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0x4D, 0x02, 0x84, 0xC7)),
+                CreateBrush(0x50, 0x02, 0x84, 0xC7)),
             DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x22, 0x16, 0xA3, 0x4A),
-                CreateBrush(0xFF, 0x15, 0x80, 0x3D),
+                CreateBrush(0x26, 0x16, 0xA3, 0x4A),
+                CreateBrush(0xFF, 0x12, 0x75, 0x36),
                 CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0x4D, 0x16, 0xA3, 0x4A)),
+                CreateBrush(0x50, 0x16, 0xA3, 0x4A)),
             SleepAccent: new AccentPair(
-                CreateBrush(0x16, 0x0F, 0x17, 0x2A),
-                CreateBrush(0xFF, 0x56, 0x65, 0x7A),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
+                CreateBrush(0x18, 0x0F, 0x17, 0x2A),
+                CreateBrush(0xFF, 0x52, 0x61, 0x76),
+                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
                 CreateBrush(0x00, 0x00, 0x00, 0x00)));
 
         public static readonly ThemePalette Dark = new(
-            // 高不透明度同色系深灰蓝底：贴合 Win11 深色任务栏，文字边缘清锐
-            DockBackground: CreateVerticalGradient(0xDF, 0x21, 0x27, 0x32, 0xE8, 0x1B, 0x20, 0x29),
-            DockBorderBrush: CreateBrush(0x1F, 0xFF, 0xFF, 0xFF),
-            PrimaryText: CreateBrush(0xFF, 0xFA, 0xFC, 0xFF),
-            SecondaryText: CreateBrush(0xFF, 0xC0, 0xCC, 0xDE),
-            UnitText: CreateBrush(0xFF, 0x90, 0xA0, 0xB8),
+            DockBackground: CreateVerticalGradient(0xE0, 0x21, 0x27, 0x32, 0xEA, 0x1B, 0x20, 0x29),
+            DockBorderBrush: CreateBrush(0x22, 0xFF, 0xFF, 0xFF),
+            PrimaryText: CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
+            SecondaryText: CreateBrush(0xFF, 0xC8, 0xD3, 0xE3),
+            UnitText: CreateBrush(0xFF, 0x94, 0xA4, 0xBC),
             MutedText: CreateBrush(0xFF, 0x90, 0xA0, 0xB6),
-            SeparatorBrush: CreateBrush(0x1E, 0xFF, 0xFF, 0xFF),
-            TrackBackground: CreateBrush(0x22, 0xFF, 0xFF, 0xFF),
+            SeparatorBrush: CreateBrush(0x20, 0xFF, 0xFF, 0xFF),
+            TrackBackground: CreateBrush(0x24, 0xFF, 0xFF, 0xFF),
             WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
             DangerText: CreateBrush(0xFF, 0xFF, 0x6B, 0x6B),
             NetDownAccent: CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
             NetUpAccent: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
             CpuAccent: new AccentPair(
-                CreateBrush(0x34, 0x3B, 0x82, 0xF6),
-                CreateBrush(0xFF, 0x72, 0xB1, 0xFF),
+                CreateBrush(0x36, 0x3B, 0x82, 0xF6),
+                CreateBrush(0xFF, 0x7A, 0xB7, 0xFF),
                 CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
                 CreateBrush(0x55, 0x60, 0xA5, 0xFA)),
             MemoryAccent: new AccentPair(
-                CreateBrush(0x34, 0x8B, 0x5C, 0xF6),
-                CreateBrush(0xFF, 0xC8, 0xBA, 0xFE),
+                CreateBrush(0x36, 0x8B, 0x5C, 0xF6),
+                CreateBrush(0xFF, 0xCC, 0xBE, 0xFE),
                 CreateBrush(0xFF, 0xA7, 0x8B, 0xFA),
                 CreateBrush(0x5A, 0xA7, 0x8B, 0xFA)),
             IntelGpuAccent: new AccentPair(
-                CreateBrush(0x34, 0x0E, 0xA5, 0xE9),
-                CreateBrush(0xFF, 0x52, 0xC7, 0xFC),
+                CreateBrush(0x36, 0x0E, 0xA5, 0xE9),
+                CreateBrush(0xFF, 0x58, 0xCB, 0xFD),
                 CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
                 CreateBrush(0x55, 0x38, 0xBD, 0xF8)),
             DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x34, 0x22, 0xC5, 0x5E),
-                CreateBrush(0xFF, 0x5E, 0xE5, 0x8F),
+                CreateBrush(0x36, 0x22, 0xC5, 0x5E),
+                CreateBrush(0xFF, 0x64, 0xE8, 0x94),
                 CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
                 CreateBrush(0x55, 0x4A, 0xDE, 0x80)),
             SleepAccent: new AccentPair(
-                CreateBrush(0x18, 0xFF, 0xFF, 0xFF),
+                CreateBrush(0x1A, 0xFF, 0xFF, 0xFF),
                 CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
+                CreateBrush(0xFF, 0x64, 0x74, 0x8B),
                 CreateBrush(0x00, 0x00, 0x00, 0x00)));
 
         public AccentPair GetAccent(DeviceAccentKind kind, bool isSleeping)
@@ -193,25 +199,35 @@ public partial class OverlayBarWindow : Window
         }
     }
 
+    /// <summary>
+    /// 三套样式共用同一套槽位视图绑定：不同样式仅在构造时决定布局与可选组件，刷新逻辑保持单一真相源
+    /// </summary>
     private sealed class ComputeSlotView
     {
-        public required Border BadgeBorder { get; init; }
+        public required TaskbarBarStyle Style { get; init; }
+        public Border? BadgeBorder { get; init; }
+        public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
         public required Run TempValueRun { get; init; }
         public required Run TempUnitRun { get; init; }
         public required Run PowerValueRun { get; init; }
         public required Run PowerUnitRun { get; init; }
-        public required Run ClockValueRun { get; init; }
-        public required Run ClockUnitRun { get; init; }
-        public required Border LoadTrack { get; init; }
-        public required Border LoadFill { get; init; }
+        public Run? ClockValueRun { get; init; }
+        public Run? ClockUnitRun { get; init; }
+        public Border? LoadTrack { get; init; }
+        public Border? LoadFill { get; init; }
         public required Run LoadValueRun { get; init; }
         public required Run LoadUnitRun { get; init; }
+        public double ActiveTempFontSize { get; init; }
+        public double SleepTempFontSize { get; init; }
+        public string TempUnitSymbol { get; init; } = "°C";
     }
 
     private sealed class MemorySlotView
     {
-        public required Border BadgeBorder { get; init; }
+        public required TaskbarBarStyle Style { get; init; }
+        public Border? BadgeBorder { get; init; }
+        public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
         public required Run UsedValueRun { get; init; }
         public required Run UsedUnitRun { get; init; }
@@ -220,9 +236,9 @@ public partial class OverlayBarWindow : Window
         public required Run CommitPrefixRun { get; init; }
         public required Run CommitValueRun { get; init; }
         public required Run CommitUnitRun { get; init; }
-        public required Border TrackBorder { get; init; }
-        public required Border CommitFill { get; init; }
-        public required Border PhysicalFill { get; init; }
+        public Border? TrackBorder { get; init; }
+        public Border? CommitFill { get; init; }
+        public Border? PhysicalFill { get; init; }
     }
 
     private sealed class NetworkSlotView
@@ -233,6 +249,7 @@ public partial class OverlayBarWindow : Window
         public required TextBlock UpArrow { get; init; }
         public required Run UpValueRun { get; init; }
         public required Run UpUnitRun { get; init; }
+        public bool IncludeSpaceBeforeUnit { get; init; } = true;
     }
 
     public IntPtr WindowHandle => _hwnd;
@@ -309,8 +326,6 @@ public partial class OverlayBarWindow : Window
             return IntPtr.Zero;
         }
 
-        // 锁定位置状态下在 WndProc 直接截获原生左键抬起消息，
-        // 避免 WS_EX_NOACTIVATE 窗口上 WPF CaptureMouse 在非前台态丢点击
         if (msg == WM_LBUTTONUP && _config.LockPosition)
         {
             handled = true;
@@ -513,7 +528,8 @@ public partial class OverlayBarWindow : Window
 
     private void EnsureLayout(List<DeviceMetrics> computeDevices, bool showRam, bool showNet)
     {
-        string sig = $"{string.Join('|', computeDevices.Select(d => $"{d.Id}:{d.ShortName}"))}#R:{showRam}#N:{showNet}";
+        var style = _config.BarStyle;
+        string sig = $"S:{style}|{string.Join('|', computeDevices.Select(d => $"{d.Id}:{d.ShortName}"))}#R:{showRam}#N:{showNet}";
         if (sig == _lastLayoutSignature) return;
 
         _lastLayoutSignature = sig;
@@ -523,6 +539,11 @@ public partial class OverlayBarWindow : Window
         _separators.Clear();
         DevicesPanel.Children.Clear();
 
+        DockBorder.Padding = style == TaskbarBarStyle.Compact
+            ? new Thickness(6, 2, 6, 2)
+            : new Thickness(7, 2, 7, 2);
+
+        double sepMarginX = style == TaskbarBarStyle.Compact ? 4 : 5;
         bool hasPrevious = false;
         void AddSeparatorIfNeeded()
         {
@@ -535,7 +556,7 @@ public partial class OverlayBarWindow : Window
             {
                 Width = 1,
                 Height = 24,
-                Margin = new Thickness(5, 0, 5, 0),
+                Margin = new Thickness(sepMarginX, 0, sepMarginX, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Fill = _palette.SeparatorBrush
             };
@@ -547,7 +568,7 @@ public partial class OverlayBarWindow : Window
         if (cpu is not null)
         {
             AddSeparatorIfNeeded();
-            var (panel, view) = BuildComputeSlot();
+            var (panel, view) = BuildComputeSlot(style);
             _computeViews[cpu.Id] = view;
             DevicesPanel.Children.Add(panel);
         }
@@ -555,7 +576,7 @@ public partial class OverlayBarWindow : Window
         if (showRam)
         {
             AddSeparatorIfNeeded();
-            var (panel, view) = BuildMemorySlot();
+            var (panel, view) = BuildMemorySlot(style);
             _memoryView = view;
             DevicesPanel.Children.Add(panel);
         }
@@ -563,7 +584,7 @@ public partial class OverlayBarWindow : Window
         foreach (var gpu in computeDevices.Where(d => d.IsGpu))
         {
             AddSeparatorIfNeeded();
-            var (panel, view) = BuildComputeSlot();
+            var (panel, view) = BuildComputeSlot(style);
             _computeViews[gpu.Id] = view;
             DevicesPanel.Children.Add(panel);
         }
@@ -571,22 +592,29 @@ public partial class OverlayBarWindow : Window
         if (showNet)
         {
             AddSeparatorIfNeeded();
-            var (panel, view) = BuildNetworkSlot();
+            var (panel, view) = BuildNetworkSlot(style);
             _networkView = view;
             DevicesPanel.Children.Add(panel);
         }
     }
 
-    private (StackPanel Panel, ComputeSlotView View) BuildComputeSlot()
+    private (FrameworkElement Panel, ComputeSlotView View) BuildComputeSlot(TaskbarBarStyle style) =>
+        style switch
+        {
+            TaskbarBarStyle.HighContrast => BuildHighContrastComputeSlot(),
+            TaskbarBarStyle.Compact => BuildCompactComputeSlot(),
+            _ => BuildStandardComputeSlot()
+        };
+
+    private (FrameworkElement Panel, ComputeSlotView View) BuildStandardComputeSlot()
     {
         var slot = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Width = ComputeSlotWidthDip,
+            Width = StdComputeWidthDip,
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // 第一行：徽标 (44) + 温度 (37) + 功耗 (37) = 118 DIP
         var topRow = new Grid { Height = 16 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(37) });
@@ -622,7 +650,6 @@ public partial class OverlayBarWindow : Window
         topRow.Children.Add(tempBlock);
         topRow.Children.Add(powerBlock);
 
-        // 第二行：频率 (33) + 进度条区 (55) + 占用率 (30) = 118 DIP
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(33) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(55) });
@@ -640,7 +667,7 @@ public partial class OverlayBarWindow : Window
         };
         var loadTrack = new Border
         {
-            Width = ComputeBarTrackDip,
+            Width = StdComputeBarDip,
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
@@ -663,6 +690,7 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new ComputeSlotView
         {
+            Style = TaskbarBarStyle.Standard,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             TempValueRun = tempVal,
@@ -674,20 +702,172 @@ public partial class OverlayBarWindow : Window
             LoadTrack = loadTrack,
             LoadFill = loadFill,
             LoadValueRun = loadVal,
-            LoadUnitRun = loadUnit
+            LoadUnitRun = loadUnit,
+            ActiveTempFontSize = 12,
+            SleepTempFontSize = 10,
+            TempUnitSymbol = "°C"
         });
     }
 
-    private (StackPanel Panel, MemorySlotView View) BuildMemorySlot()
+    private static (FrameworkElement Panel, ComputeSlotView View) BuildHighContrastComputeSlot()
+    {
+        var root = new Grid
+        {
+            Width = HighComputeWidthDip,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(90) });
+
+        var accentBar = new Border
+        {
+            Width = 3,
+            Height = 26,
+            CornerRadius = new CornerRadius(1.5),
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(accentBar, 0);
+
+        var rows = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(rows, 1);
+
+        var topRow = new Grid { Height = 17 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+
+        var badgeText = new TextBlock
+        {
+            FontFamily = UiFont,
+            FontSize = 10,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        Grid.SetColumn(badgeText, 0);
+
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(13, FontWeights.Bold, 10, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(tempBlock, 1);
+
+        topRow.Children.Add(badgeText);
+        topRow.Children.Add(tempBlock);
+
+        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Left);
+        Grid.SetColumn(powerBlock, 0);
+
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(loadBlock, 1);
+
+        bottomRow.Children.Add(powerBlock);
+        bottomRow.Children.Add(loadBlock);
+
+        rows.Children.Add(topRow);
+        rows.Children.Add(bottomRow);
+
+        root.Children.Add(accentBar);
+        root.Children.Add(rows);
+
+        return (root, new ComputeSlotView
+        {
+            Style = TaskbarBarStyle.HighContrast,
+            AccentBar = accentBar,
+            BadgeText = badgeText,
+            TempValueRun = tempVal,
+            TempUnitRun = tempUnit,
+            PowerValueRun = powerVal,
+            PowerUnitRun = powerUnit,
+            LoadValueRun = loadVal,
+            LoadUnitRun = loadUnit,
+            ActiveTempFontSize = 13,
+            SleepTempFontSize = 11,
+            TempUnitSymbol = "°C"
+        });
+    }
+
+    private static (FrameworkElement Panel, ComputeSlotView View) BuildCompactComputeSlot()
     {
         var slot = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Width = MemorySlotWidthDip,
+            Width = CompactComputeWidthDip,
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // 第一行：紫标 RAM (36) + 物理实际占用 (52) + 物理占用率 (34) = 122 DIP
+        // 第一行：品牌短标 (38) + 大温度 (30) = 68 DIP
+        var topRow = new Grid { Height = 16 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+
+        var badgeText = new TextBlock
+        {
+            FontFamily = UiFont,
+            FontSize = 9,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        Grid.SetColumn(badgeText, 0);
+
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(tempBlock, 1);
+
+        topRow.Children.Add(badgeText);
+        topRow.Children.Add(tempBlock);
+
+        // 第二行：功耗 (38) + 占用率 (30) = 68 DIP
+        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
+
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(10, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Left);
+        Grid.SetColumn(powerBlock, 0);
+
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(10, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(loadBlock, 1);
+
+        bottomRow.Children.Add(powerBlock);
+        bottomRow.Children.Add(loadBlock);
+
+        slot.Children.Add(topRow);
+        slot.Children.Add(bottomRow);
+
+        return (slot, new ComputeSlotView
+        {
+            Style = TaskbarBarStyle.Compact,
+            BadgeText = badgeText,
+            TempValueRun = tempVal,
+            TempUnitRun = tempUnit,
+            PowerValueRun = powerVal,
+            PowerUnitRun = powerUnit,
+            LoadValueRun = loadVal,
+            LoadUnitRun = loadUnit,
+            ActiveTempFontSize = 12,
+            SleepTempFontSize = 9,
+            TempUnitSymbol = "°"
+        });
+    }
+
+    private (FrameworkElement Panel, MemorySlotView View) BuildMemorySlot(TaskbarBarStyle style) =>
+        style switch
+        {
+            TaskbarBarStyle.HighContrast => BuildHighContrastMemorySlot(),
+            TaskbarBarStyle.Compact => BuildCompactMemorySlot(),
+            _ => BuildStandardMemorySlot()
+        };
+
+    private (FrameworkElement Panel, MemorySlotView View) BuildStandardMemorySlot()
+    {
+        var slot = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Width = StdMemoryWidthDip,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
         var topRow = new Grid { Height = 16 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
@@ -722,24 +902,11 @@ public partial class OverlayBarWindow : Window
         topRow.Children.Add(usedBlock);
         topRow.Children.Add(pctBlock);
 
-        // 第二行：提交页读数 (62) + 双层进度条 (60) = 122 DIP
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
 
-        var commitPrefix = new Run { Text = "交 ", FontSize = 9, FontWeight = FontWeights.Normal };
-        var commitVal = new Run { FontSize = 10, FontWeight = FontWeights.Medium };
-        var commitUnit = new Run { Text = "G", FontSize = 9, FontWeight = FontWeights.Normal };
-        var commitBlock = new TextBlock
-        {
-            FontFamily = UiFont,
-            TextAlignment = TextAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Typography.SetNumeralAlignment(commitBlock, FontNumeralAlignment.Tabular);
-        commitBlock.Inlines.Add(commitPrefix);
-        commitBlock.Inlines.Add(commitVal);
-        commitBlock.Inlines.Add(commitUnit);
+        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交 ", 10, FontWeights.Medium, 9);
         Grid.SetColumn(commitBlock, 0);
 
         var commitFill = new Border
@@ -762,7 +929,7 @@ public partial class OverlayBarWindow : Window
 
         var trackBorder = new Border
         {
-            Width = MemoryBarTrackDip,
+            Width = StdMemoryBarDip,
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
@@ -781,6 +948,7 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new MemorySlotView
         {
+            Style = TaskbarBarStyle.Standard,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             UsedValueRun = usedVal,
@@ -796,49 +964,201 @@ public partial class OverlayBarWindow : Window
         });
     }
 
-    private static (StackPanel Panel, NetworkSlotView View) BuildNetworkSlot()
+    private static (FrameworkElement Panel, MemorySlotView View) BuildHighContrastMemorySlot()
     {
-        var slot = new StackPanel
+        var root = new Grid
         {
-            Orientation = Orientation.Vertical,
-            Width = NetworkSlotWidthDip,
+            Width = HighMemoryWidthDip,
             VerticalAlignment = VerticalAlignment.Center
         };
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(98) });
 
-        var downRow = new Grid { Height = 16 };
-        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
-
-        var downArrow = new TextBlock
+        var accentBar = new Border
         {
-            Text = "↓",
-            FontFamily = UiFont,
-            FontSize = 11,
-            FontWeight = FontWeights.Bold,
+            Width = 3,
+            Height = 26,
+            CornerRadius = new CornerRadius(1.5),
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center
         };
-        Grid.SetColumn(downArrow, 0);
+        Grid.SetColumn(accentBar, 0);
 
-        var (downBlock, downVal, downUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(downBlock, 1);
-        downRow.Children.Add(downArrow);
-        downRow.Children.Add(downBlock);
+        var rows = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(rows, 1);
 
-        var upRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
-        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+        var topRow = new Grid { Height = 17 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(64) });
 
-        var upArrow = new TextBlock
+        var badgeText = new TextBlock
         {
-            Text = "↑",
+            Text = "RAM",
             FontFamily = UiFont,
             FontSize = 10,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center
         };
+        Grid.SetColumn(badgeText, 0);
+
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(13, FontWeights.Bold, 10, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(usedBlock, 1);
+
+        topRow.Children.Add(badgeText);
+        topRow.Children.Add(usedBlock);
+
+        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+
+        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交 ", 10, FontWeights.SemiBold, 9);
+        Grid.SetColumn(commitBlock, 0);
+
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(pctBlock, 1);
+
+        bottomRow.Children.Add(commitBlock);
+        bottomRow.Children.Add(pctBlock);
+
+        rows.Children.Add(topRow);
+        rows.Children.Add(bottomRow);
+
+        root.Children.Add(accentBar);
+        root.Children.Add(rows);
+
+        return (root, new MemorySlotView
+        {
+            Style = TaskbarBarStyle.HighContrast,
+            AccentBar = accentBar,
+            BadgeText = badgeText,
+            UsedValueRun = usedVal,
+            UsedUnitRun = usedUnit,
+            PctValueRun = pctVal,
+            PctUnitRun = pctUnit,
+            CommitPrefixRun = commitPrefix,
+            CommitValueRun = commitVal,
+            CommitUnitRun = commitUnit
+        });
+    }
+
+    private static (FrameworkElement Panel, MemorySlotView View) BuildCompactMemorySlot()
+    {
+        var slot = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Width = CompactMemoryWidthDip,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var topRow = new Grid { Height = 16 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+
+        var badgeText = new TextBlock
+        {
+            Text = "RAM",
+            FontFamily = UiFont,
+            FontSize = 9,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(badgeText, 0);
+
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(usedBlock, 1);
+
+        topRow.Children.Add(badgeText);
+        topRow.Children.Add(usedBlock);
+
+        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
+
+        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交", 9, FontWeights.SemiBold, 8);
+        Grid.SetColumn(commitBlock, 0);
+
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(10, FontWeights.Bold, 8, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(pctBlock, 1);
+
+        bottomRow.Children.Add(commitBlock);
+        bottomRow.Children.Add(pctBlock);
+
+        slot.Children.Add(topRow);
+        slot.Children.Add(bottomRow);
+
+        return (slot, new MemorySlotView
+        {
+            Style = TaskbarBarStyle.Compact,
+            BadgeText = badgeText,
+            UsedValueRun = usedVal,
+            UsedUnitRun = usedUnit,
+            PctValueRun = pctVal,
+            PctUnitRun = pctUnit,
+            CommitPrefixRun = commitPrefix,
+            CommitValueRun = commitVal,
+            CommitUnitRun = commitUnit
+        });
+    }
+
+    /// <summary>
+    /// 网速槽上下行统一采用完全一致的字号与字重，仅靠翠绿 ↓ 与暖橙 ↑ 区分方向
+    /// </summary>
+    private static (FrameworkElement Panel, NetworkSlotView View) BuildNetworkSlot(TaskbarBarStyle style)
+    {
+        double width = style switch
+        {
+            TaskbarBarStyle.HighContrast => HighNetworkWidthDip,
+            TaskbarBarStyle.Compact => CompactNetworkWidthDip,
+            _ => StdNetworkWidthDip
+        };
+        double arrowCol = style == TaskbarBarStyle.HighContrast ? 14 : style == TaskbarBarStyle.Compact ? 11 : 12;
+        double valueCol = width - arrowCol;
+        double arrowFont = style == TaskbarBarStyle.HighContrast ? 11 : 10;
+        double valueFont = style == TaskbarBarStyle.HighContrast ? 12 : 11;
+        double unitFont = style == TaskbarBarStyle.Compact ? 8 : 9;
+        FontWeight valueWeight = style == TaskbarBarStyle.Standard ? FontWeights.SemiBold : FontWeights.Bold;
+
+        var slot = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Width = width,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+
+        var downRow = new Grid { Height = 16 };
+        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
+        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
+
+        var downArrow = new TextBlock
+        {
+            Text = "↓",
+            FontFamily = UiFont,
+            FontSize = arrowFont,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(downArrow, 0);
+
+        var (downBlock, downVal, downUnit) = CreateDualRunMetric(valueFont, valueWeight, unitFont, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(downBlock, 1);
+        downRow.Children.Add(downArrow);
+        downRow.Children.Add(downBlock);
+
+        var upRow = new Grid { Height = 16, Margin = new Thickness(0, 1, 0, 0) };
+        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
+        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
+
+        var upArrow = new TextBlock
+        {
+            Text = "↑",
+            FontFamily = UiFont,
+            FontSize = arrowFont,
+            FontWeight = FontWeights.Bold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         Grid.SetColumn(upArrow, 0);
 
-        var (upBlock, upVal, upUnit) = CreateDualRunMetric(10, FontWeights.Medium, 9, FontWeights.Normal, TextAlignment.Right);
+        var (upBlock, upVal, upUnit) = CreateDualRunMetric(valueFont, valueWeight, unitFont, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(upBlock, 1);
         upRow.Children.Add(upArrow);
         upRow.Children.Add(upBlock);
@@ -853,7 +1173,8 @@ public partial class OverlayBarWindow : Window
             DownUnitRun = downUnit,
             UpArrow = upArrow,
             UpValueRun = upVal,
-            UpUnitRun = upUnit
+            UpUnitRun = upUnit,
+            IncludeSpaceBeforeUnit = style != TaskbarBarStyle.Compact
         });
     }
 
@@ -878,18 +1199,41 @@ public partial class OverlayBarWindow : Window
         return (block, valueRun, unitRun);
     }
 
+    private static (TextBlock Block, Run PrefixRun, Run ValueRun, Run UnitRun) CreateCommitMetric(
+        string prefix,
+        double valueSize,
+        FontWeight valueWeight,
+        double auxSize)
+    {
+        var prefixRun = new Run { Text = prefix, FontSize = auxSize, FontWeight = FontWeights.Normal };
+        var valueRun = new Run { FontSize = valueSize, FontWeight = valueWeight };
+        var unitRun = new Run { Text = "G", FontSize = auxSize, FontWeight = FontWeights.Normal };
+        var block = new TextBlock
+        {
+            FontFamily = UiFont,
+            TextAlignment = TextAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Typography.SetNumeralAlignment(block, FontNumeralAlignment.Tabular);
+        block.Inlines.Add(prefixRun);
+        block.Inlines.Add(valueRun);
+        block.Inlines.Add(unitRun);
+        return (block, prefixRun, valueRun, unitRun);
+    }
+
     private void UpdateComputeSlot(ComputeSlotView view, DeviceMetrics m)
     {
         var accent = _palette.GetAccent(HardwareFormatter.GetAccentKind(m), m.IsSleeping);
-        view.BadgeBorder.Background = accent.TagBg;
+        if (view.BadgeBorder is not null) view.BadgeBorder.Background = accent.TagBg;
         view.BadgeText.Text = m.ShortName;
         view.BadgeText.Foreground = accent.TagFg;
-        view.LoadTrack.Background = _palette.TrackBackground;
+        if (view.LoadTrack is not null) view.LoadTrack.Background = _palette.TrackBackground;
 
         if (m.IsSleeping)
         {
+            if (view.AccentBar is not null) view.AccentBar.Background = accent.BarFill;
             view.TempValueRun.Text = "休眠";
-            view.TempValueRun.FontSize = 10;
+            view.TempValueRun.FontSize = view.SleepTempFontSize;
             view.TempValueRun.FontWeight = FontWeights.Medium;
             view.TempValueRun.Foreground = _palette.MutedText;
             view.TempUnitRun.Text = string.Empty;
@@ -899,12 +1243,16 @@ public partial class OverlayBarWindow : Window
             view.PowerUnitRun.Text = "W";
             view.PowerUnitRun.Foreground = _palette.UnitText;
 
-            view.ClockValueRun.Text = "--";
-            view.ClockValueRun.Foreground = _palette.MutedText;
-            view.ClockUnitRun.Text = "G";
-            view.ClockUnitRun.Foreground = _palette.UnitText;
+            if (view.ClockValueRun is not null && view.ClockUnitRun is not null)
+            {
+                view.ClockValueRun.Text = "--";
+                view.ClockValueRun.Foreground = _palette.MutedText;
+                view.ClockUnitRun.Text = "G";
+                view.ClockUnitRun.Foreground = _palette.UnitText;
+            }
 
-            view.LoadFill.Width = 0;
+            if (view.LoadFill is not null) view.LoadFill.Width = 0;
+
             view.LoadValueRun.Text = "0";
             view.LoadValueRun.Foreground = _palette.MutedText;
             view.LoadUnitRun.Text = "%";
@@ -913,11 +1261,19 @@ public partial class OverlayBarWindow : Window
         }
 
         var alert = HardwareFormatter.GetTemperatureAlertLevel(m.TemperatureC, _config.HighTempThresholdC);
+        Brush statusAccent = alert switch
+        {
+            TemperatureAlertLevel.Danger => _palette.DangerText,
+            TemperatureAlertLevel.Warning => _palette.WarnText,
+            _ => accent.BarFill
+        };
 
-        view.TempValueRun.FontSize = 12;
+        if (view.AccentBar is not null) view.AccentBar.Background = statusAccent;
+
+        view.TempValueRun.FontSize = view.ActiveTempFontSize;
         view.TempValueRun.FontWeight = FontWeights.Bold;
         view.TempValueRun.Text = HardwareFormatter.FormatTemperatureValue(m.TemperatureC);
-        view.TempUnitRun.Text = "°C";
+        view.TempUnitRun.Text = view.TempUnitSymbol;
         view.TempUnitRun.Foreground = _palette.UnitText;
         view.TempValueRun.Foreground = m.TemperatureC.HasValue
             ? alert switch
@@ -933,21 +1289,22 @@ public partial class OverlayBarWindow : Window
         view.PowerUnitRun.Text = "W";
         view.PowerUnitRun.Foreground = _palette.UnitText;
 
-        view.ClockValueRun.Text = HardwareFormatter.FormatClockValue(m.ClockMHz);
-        view.ClockValueRun.Foreground = m.ClockMHz is > 10f ? _palette.SecondaryText : _palette.MutedText;
-        view.ClockUnitRun.Text = "G";
-        view.ClockUnitRun.Foreground = _palette.UnitText;
-
-        float clampedLoad = m.LoadPercent.HasValue ? Math.Clamp(m.LoadPercent.Value, 0f, 100f) : 0f;
-        view.LoadFill.Width = clampedLoad > 0.5f
-            ? Math.Max(3.0, Math.Round(ComputeBarTrackDip * (clampedLoad / 100.0)))
-            : 0;
-        view.LoadFill.Background = alert switch
+        if (view.ClockValueRun is not null && view.ClockUnitRun is not null)
         {
-            TemperatureAlertLevel.Danger => _palette.DangerText,
-            TemperatureAlertLevel.Warning => _palette.WarnText,
-            _ => accent.BarFill
-        };
+            view.ClockValueRun.Text = HardwareFormatter.FormatClockValue(m.ClockMHz);
+            view.ClockValueRun.Foreground = m.ClockMHz is > 10f ? _palette.SecondaryText : _palette.MutedText;
+            view.ClockUnitRun.Text = "G";
+            view.ClockUnitRun.Foreground = _palette.UnitText;
+        }
+
+        if (view.LoadFill is not null)
+        {
+            float clampedLoad = m.LoadPercent.HasValue ? Math.Clamp(m.LoadPercent.Value, 0f, 100f) : 0f;
+            view.LoadFill.Width = clampedLoad > 0.5f
+                ? Math.Max(3.0, Math.Round(StdComputeBarDip * (clampedLoad / 100.0)))
+                : 0;
+            view.LoadFill.Background = statusAccent;
+        }
 
         view.LoadValueRun.Text = HardwareFormatter.FormatLoadValue(m.LoadPercent);
         view.LoadValueRun.Foreground = m.LoadPercent.HasValue ? _palette.PrimaryText : _palette.MutedText;
@@ -958,9 +1315,9 @@ public partial class OverlayBarWindow : Window
     private void UpdateMemorySlot(MemorySlotView view, MemoryMetrics mem)
     {
         var accent = _palette.MemoryAccent;
-        view.BadgeBorder.Background = accent.TagBg;
+        if (view.BadgeBorder is not null) view.BadgeBorder.Background = accent.TagBg;
         view.BadgeText.Foreground = accent.TagFg;
-        view.TrackBorder.Background = _palette.TrackBackground;
+        if (view.TrackBorder is not null) view.TrackBorder.Background = _palette.TrackBackground;
 
         float physPct = Math.Clamp(mem.PhysicalUsedPercent, 0f, 100f);
         float commitPct = Math.Clamp(mem.CommitPercent, 0f, 100f);
@@ -968,6 +1325,7 @@ public partial class OverlayBarWindow : Window
         bool warnPressure = physPct >= 80f || commitPct >= 85f;
 
         Brush activeFill = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.BarFill;
+        if (view.AccentBar is not null) view.AccentBar.Background = activeFill;
 
         view.UsedValueRun.Text = HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes);
         view.UsedValueRun.Foreground = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : _palette.PrimaryText;
@@ -984,17 +1342,21 @@ public partial class OverlayBarWindow : Window
         view.CommitValueRun.Foreground = commitPct >= 85f ? _palette.WarnText : _palette.SecondaryText;
         view.CommitUnitRun.Foreground = _palette.UnitText;
 
-        view.CommitFill.Width = commitPct > 0.5f ? Math.Max(3.0, Math.Round(MemoryBarTrackDip * (commitPct / 100.0))) : 0;
-        view.CommitFill.Background = highPressure ? _palette.DangerText : accent.BarSubtleFill;
+        if (view.CommitFill is not null && view.PhysicalFill is not null)
+        {
+            view.CommitFill.Width = commitPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (commitPct / 100.0))) : 0;
+            view.CommitFill.Background = highPressure ? _palette.DangerText : accent.BarSubtleFill;
 
-        view.PhysicalFill.Width = physPct > 0.5f ? Math.Max(3.0, Math.Round(MemoryBarTrackDip * (physPct / 100.0))) : 0;
-        view.PhysicalFill.Background = activeFill;
+            view.PhysicalFill.Width = physPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (physPct / 100.0))) : 0;
+            view.PhysicalFill.Background = activeFill;
+        }
     }
 
     private void UpdateNetworkSlot(NetworkSlotView view, NetworkMetrics net)
     {
         var (downVal, downUnit) = HardwareFormatter.FormatNetworkSpeedParts(net.DownloadBytesPerSec);
         var (upVal, upUnit) = HardwareFormatter.FormatNetworkSpeedParts(net.UploadBytesPerSec);
+        string sp = view.IncludeSpaceBeforeUnit ? " " : string.Empty;
 
         bool downActive = net.DownloadBytesPerSec >= 1024;
         bool upActive = net.UploadBytesPerSec >= 1024;
@@ -1002,13 +1364,14 @@ public partial class OverlayBarWindow : Window
         view.DownArrow.Foreground = downActive ? _palette.NetDownAccent : _palette.MutedText;
         view.DownValueRun.Text = downVal;
         view.DownValueRun.Foreground = downActive ? _palette.PrimaryText : _palette.MutedText;
-        view.DownUnitRun.Text = " " + downUnit;
+        view.DownUnitRun.Text = sp + downUnit;
         view.DownUnitRun.Foreground = _palette.UnitText;
 
+        // 上传与下载使用相同的活跃主色与字号权重，视觉完全对称
         view.UpArrow.Foreground = upActive ? _palette.NetUpAccent : _palette.MutedText;
         view.UpValueRun.Text = upVal;
-        view.UpValueRun.Foreground = upActive ? _palette.SecondaryText : _palette.MutedText;
-        view.UpUnitRun.Text = " " + upUnit;
+        view.UpValueRun.Foreground = upActive ? _palette.PrimaryText : _palette.MutedText;
+        view.UpUnitRun.Text = sp + upUnit;
         view.UpUnitRun.Foreground = _palette.UnitText;
     }
 
@@ -1028,7 +1391,6 @@ public partial class OverlayBarWindow : Window
         }
     }
 
-    // 仅在用户主动解锁位置（LockPosition == false）时启用拖动，锁定态下所有点击由 WndProc 直接零延迟处理
     private void DockBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
         if (_config.LockPosition || _currentTaskbar is null) return;
@@ -1076,7 +1438,6 @@ public partial class OverlayBarWindow : Window
     private void DockBorder_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
-        // 在鼠标右键抬起同步栈帧内直接弹出 Win32 原生菜单，保留系统前台输入权限
         _showContextMenu(System.Windows.Forms.Cursor.Position);
     }
 }

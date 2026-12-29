@@ -12,6 +12,14 @@ public enum TaskbarDockAlignment
     Right
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TaskbarBarStyle
+{
+    Standard,
+    HighContrast,
+    Compact
+}
+
 /// <summary>
 /// 应用程序持久化配置，默认保存在 %LocalAppData%\TaskbarMonitor\config.json
 /// </summary>
@@ -36,6 +44,11 @@ public sealed class AppConfig
     /// 任务栏停靠位置：Left（任务栏左下角）或 Right（系统托盘区左侧）
     /// </summary>
     public TaskbarDockAlignment DockAlignment { get; set; } = TaskbarDockAlignment.Left;
+
+    /// <summary>
+    /// 常驻条外观样式：Standard（标准仪表槽）、HighContrast（醒目大字）、Compact（极简窄栏）
+    /// </summary>
+    public TaskbarBarStyle BarStyle { get; set; } = TaskbarBarStyle.Standard;
 
     /// <summary>
     /// 采样刷新间隔（毫秒），默认 1000ms，避免高频轮询阻止 CPU 进入节能状态
@@ -118,6 +131,11 @@ public sealed class AppConfig
         if (!Enum.IsDefined(DockAlignment))
         {
             DockAlignment = TaskbarDockAlignment.Left;
+        }
+
+        if (!Enum.IsDefined(BarStyle))
+        {
+            BarStyle = TaskbarBarStyle.Standard;
         }
 
         HiddenGpuIds = HiddenGpuIds is null
