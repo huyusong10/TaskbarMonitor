@@ -51,4 +51,23 @@ if ($LASTEXITCODE -ne 0) {
 
 $totalBytes = (Get-ChildItem -Path $OutputDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 $totalMb = [Math]::Round($totalBytes / 1MB, 2)
+
+# 复制新机依赖安装脚本到便携目录，方便迁移到其他电脑时一键补齐 PawnIO 与运行库
+$depsScript = Join-Path $PSScriptRoot "install-deps.cmd"
+if (Test-Path $depsScript) {
+    Copy-Item -Path $depsScript -Destination (Join-Path $OutputDir "首次使用-安装依赖.cmd") -Force
+}
+
+# 生成便携版 zip 包输出到 dist\ 目录
+$distDir = Join-Path $repoRoot "dist"
+New-Item -ItemType Directory -Path $distDir -Force | Out-Null
+[xml]$buildProps = Get-Content (Join-Path $repoRoot "Directory.Build.props")
+$version = $buildProps.Project.PropertyGroup.Version
+$flavor = if ($SelfContained) { "standalone" } else { "portable" }
+$zipPath = Join-Path $distDir "TaskbarMonitor-v$version-win-x64-$flavor.zip"
+if (Test-Path $zipPath) { Remove-Item -Path $zipPath -Force }
+Compress-Archive -Path (Join-Path $OutputDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+$zipMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+
 Write-Host "发布完成：$OutputDir\TaskbarMonitor.exe（目录总计 $totalMb MB）" -ForegroundColor Green
+Write-Host "便携压缩包：$zipPath（$zipMb MB）" -ForegroundColor Green
