@@ -16,7 +16,7 @@
 | 内存物理占用、提交页、缓存与内核池采集 | [MemorySensorProvider.cs](../../src/TaskbarMonitor/Sensors/MemorySensorProvider.cs) |
 | 物理网卡网速采集与过滤驱动防翻倍 | [NetworkSensorProvider.cs](../../src/TaskbarMonitor/Sensors/NetworkSensorProvider.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
 | 笔记本电池电量、续航与充放电功率 | [BatterySensorProvider.cs](../../src/TaskbarMonitor/Sensors/BatterySensorProvider.cs) |
-| 任务管理器同源 PDH 全核效能与总负载采集 | [PdhCpuUtilitySampler.cs](../../src/TaskbarMonitor/Sensors/PdhCpuUtilitySampler.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
+| 任务管理器同源 PDH 全核效能与大小核/超线程拓扑探测 | [PdhCpuUtilitySampler.cs](../../src/TaskbarMonitor/Sensors/PdhCpuUtilitySampler.cs)、[CpuTopologyProvider.cs](../../src/TaskbarMonitor/Sensors/CpuTopologyProvider.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
 | 按需进程 CPU（CycleTime）、RAM 专用内存、WDDM 显存与活跃 TCP 排行 | [SystemProcessSampler.cs](../../src/TaskbarMonitor/Sensors/SystemProcessSampler.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
 | 统一采样周期调度、按区历史缓冲与诊断摘要 | [HardwareMonitorService.cs](../../src/TaskbarMonitor/Sensors/HardwareMonitorService.cs) |
 | 双进程权限隔离（降权拉起、提权代理、SDDL）与命名管道通信 | [Program.cs](../../src/TaskbarMonitor/Program.cs)、[ProcessElevationHelper.cs](../../src/TaskbarMonitor/Ipc/ProcessElevationHelper.cs)、[SensorPipeProtocol.cs](../../src/TaskbarMonitor/Ipc/SensorPipeProtocol.cs)、[SensorAgentHost.cs](../../src/TaskbarMonitor/Ipc/SensorAgentHost.cs)、[SensorPipeClient.cs](../../src/TaskbarMonitor/Ipc/SensorPipeClient.cs) |

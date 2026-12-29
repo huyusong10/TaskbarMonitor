@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Shapes;
 using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Models;
+using TaskbarMonitor.Sensors;
 using TaskbarMonitor.Taskbar;
 
 namespace TaskbarMonitor.UI;
@@ -766,8 +767,10 @@ public partial class DetailPopoverWindow : Window
         var detail = cpu.CpuDetail;
         var loads = detail?.PerCoreLoads;
         int coreCount = loads is { Count: > 0 } ? loads.Count : (detail?.LogicalCoreCount ?? Environment.ProcessorCount);
+        var topology = CpuTopologyProvider.Current;
+        bool useTopology = topology is not null && loads is not null && topology.DisplaySlots.Count == loads.Count;
 
-        // 顶行（16 DIP + 5px 间距 = 21 DIP）：显示线程总数与当前最忙单核峰值
+        // 顶行（16 DIP + 5px 间距 = 21 DIP）：显示精确大小核/超线程拓扑与当前最忙单核峰值
         float peakCore = 0f;
         if (loads is { Count: > 0 })
         {
@@ -776,8 +779,13 @@ public partial class DetailPopoverWindow : Window
                 if (c.TotalPercent > peakCore) peakCore = c.TotalPercent;
             }
         }
+
+        string titleText = topology is not null && (useTopology || topology.LogicalCoreCount == coreCount)
+            ? $"每核负载（{topology.SummaryLabel}）"
+            : $"每核负载（{coreCount} 线程）";
+
         var header = CreateSplitRow(
-            CreateText($"每核负载（{coreCount} 线程）", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
+            CreateText(titleText, 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
             CreateText(loads is { Count: > 0 } ? $"单核峰值 {peakCore:0}%" : string.Empty, 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center),
             bottomMargin: 5);
         header.Height = 16;
@@ -796,9 +804,32 @@ public partial class DetailPopoverWindow : Window
                     hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)
             };
         }
+        else if (useTopology && topology is not null)
+        {
+            if (loads.Count > 32)
+            {
+                int rowCount = loads.Count > 128 ? 4 : (loads.Count > 64 ? 3 : 2);
+                double rowGap = rowCount >= 3 ? 2.0 : 4.0;
+                double rowHeight = Math.Max(8.0, Math.Floor((44.0 - rowGap * (rowCount - 1)) / rowCount));
+                var rows = SplitSlotsIntoRows(topology.DisplaySlots, rowCount);
+
+                var multiRows = new StackPanel { Height = 44 };
+                for (int r = 0; r < rows.Count; r++)
+                {
+                    var strip = BuildTopologyCoreBarStrip(rows[r], loads, ChartInnerWidthDip, rowHeight);
+                    if (r > 0) strip.Margin = new Thickness(0, rowGap, 0, 0);
+                    multiRows.Children.Add(strip);
+                }
+                coreVisual = multiRows;
+            }
+            else
+            {
+                coreVisual = BuildTopologyCoreBarStrip(topology.DisplaySlots, loads, ChartInnerWidthDip, 44);
+            }
+        }
         else if (loads.Count > 32)
         {
-            // 按线程总数自适应拆分 2~4 行，兼容 64C/128T 与 96C/192T 等超多核工作站不裁切右侧核心
+            // 无拓扑元数据时按线程总数自适应拆分 2~4 行，兼容 64C/128T 与 96C/192T 等超多核工作站不裁切右侧核心
             int rowCount = loads.Count > 128 ? 4 : (loads.Count > 64 ? 3 : 2);
             double rowGap = rowCount >= 3 ? 2.0 : 4.0;
             double rowHeight = Math.Max(8.0, Math.Floor((44.0 - rowGap * (rowCount - 1)) / rowCount));
@@ -810,7 +841,7 @@ public partial class DetailPopoverWindow : Window
                 int start = r * perRow;
                 if (start >= loads.Count) break;
                 int take = Math.Min(perRow, loads.Count - start);
-                var strip = BuildCoreBarStrip(loads.Skip(start).Take(take).ToList(), ChartInnerWidthDip, rowHeight);
+                var strip = BuildUniformCoreBarStrip(loads.Skip(start).Take(take).ToList(), ChartInnerWidthDip, rowHeight);
                 if (r > 0) strip.Margin = new Thickness(0, rowGap, 0, 0);
                 multiRows.Children.Add(strip);
             }
@@ -818,7 +849,7 @@ public partial class DetailPopoverWindow : Window
         }
         else
         {
-            coreVisual = BuildCoreBarStrip(loads, ChartInnerWidthDip, 44);
+            coreVisual = BuildUniformCoreBarStrip(loads, ChartInnerWidthDip, 44);
         }
         coreVisual.Margin = new Thickness(0, 0, 0, 7);
         stack.Children.Add(coreVisual);
@@ -1384,7 +1415,288 @@ public partial class DetailPopoverWindow : Window
         return CreateFixedCard(Card3HeightDip, bottomMargin: 0, stack);
     }
 
-    private Canvas BuildCoreBarStrip(IReadOnlyList<CoreLoadSample> loads, double width, double height)
+    internal readonly record struct CoreBarPlacement(
+        LogicalCoreSlot Slot,
+        double LeftX,
+        double Width);
+
+    internal readonly record struct SmtBracketSpan(
+        double LeftX,
+        double RightX,
+        CpuCoreKind Kind);
+
+    internal sealed record TopologyBarStripLayout(
+        IReadOnlyList<CoreBarPlacement> Bars,
+        IReadOnlyList<double> GroupDividerXs,
+        IReadOnlyList<SmtBracketSpan> SmtBrackets);
+
+    /// <summary>
+    /// 按物理核边界将超多核（>32 线程）拆分为多行，确保同一物理核的 SMT 超线程对绝不被拆断到上下两行
+    /// </summary>
+    internal static List<List<LogicalCoreSlot>> SplitSlotsIntoRows(IReadOnlyList<LogicalCoreSlot> slots, int targetRows)
+    {
+        var rows = new List<List<LogicalCoreSlot>>();
+        if (slots.Count == 0) return rows;
+        int rowCount = Math.Max(1, targetRows);
+
+        var physGroups = new List<List<LogicalCoreSlot>>();
+        for (int i = 0; i < slots.Count; i++)
+        {
+            if (physGroups.Count == 0 || physGroups[^1][0].PhysicalCoreOrdinal != slots[i].PhysicalCoreOrdinal)
+            {
+                physGroups.Add([slots[i]]);
+            }
+            else
+            {
+                physGroups[^1].Add(slots[i]);
+            }
+        }
+
+        int perRowTarget = (slots.Count + rowCount - 1) / rowCount;
+        var current = new List<LogicalCoreSlot>();
+        foreach (var g in physGroups)
+        {
+            if (current.Count > 0 && current.Count + g.Count > perRowTarget && rows.Count < rowCount - 1)
+            {
+                rows.Add(current);
+                current = [];
+            }
+            current.AddRange(g);
+        }
+        if (current.Count > 0) rows.Add(current);
+        return rows;
+    }
+
+    /// <summary>
+    /// 计算拓扑感知每核柱阵的精确水平布局（P/E/LP-E 分区竖线、SMT 组内紧贴间距、物理核间留白与底部配对线范围），独立暴露供单测检验不溢宽
+    /// </summary>
+    internal static TopologyBarStripLayout ComputeTopologyBarLayout(IReadOnlyList<LogicalCoreSlot> slots, double width)
+    {
+        int n = slots.Count;
+        if (n == 0 || width <= 0) return new TopologyBarStripLayout([], [], []);
+
+        bool dense = n > 32;
+        double[] gapsBefore = new double[n];
+        double totalGap = 0;
+
+        for (int i = 1; i < n; i++)
+        {
+            var prev = slots[i - 1];
+            var cur = slots[i];
+            double g;
+            if (cur.Kind != prev.Kind)
+            {
+                g = dense ? 5.0 : 8.0;
+            }
+            else if (cur.PhysicalCoreOrdinal == prev.PhysicalCoreOrdinal)
+            {
+                g = dense ? 0.5 : 0.8;
+            }
+            else if (cur.HasSmt || prev.HasSmt)
+            {
+                g = dense ? 1.4 : 2.6;
+            }
+            else
+            {
+                g = dense ? 1.0 : (n >= 24 ? 1.6 : 2.4);
+            }
+            gapsBefore[i] = g;
+            totalGap += g;
+        }
+
+        // 极端多核单行保护：若总间距压缩到使柱宽不足 1 DIP，按比例收敛间距保证整体严格不超 width
+        double maxAllowedGap = Math.Max(0, width - n * 1.0);
+        if (totalGap > maxAllowedGap && totalGap > 0)
+        {
+            double gapScale = maxAllowedGap / totalGap;
+            totalGap = 0;
+            for (int i = 1; i < n; i++)
+            {
+                gapsBefore[i] *= gapScale;
+                totalGap += gapsBefore[i];
+            }
+        }
+
+        double barW = Math.Max(1.0, (width - totalGap) / n);
+        var bars = new List<CoreBarPlacement>(n);
+        var dividers = new List<double>(2);
+        var brackets = new List<SmtBracketSpan>();
+
+        double x = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (i > 0)
+            {
+                double gap = gapsBefore[i];
+                if (slots[i].Kind != slots[i - 1].Kind && gap >= 3.0)
+                {
+                    dividers.Add(x + gap / 2.0);
+                }
+                x += gap;
+            }
+
+            bars.Add(new CoreBarPlacement(slots[i], x, barW));
+            x += barW;
+        }
+
+        // 收集同一物理核的 SMT 配对水平起止范围，用于绘制底部配对连线
+        int bStart = 0;
+        while (bStart < bars.Count)
+        {
+            int phys = bars[bStart].Slot.PhysicalCoreOrdinal;
+            int bEnd = bStart;
+            while (bEnd + 1 < bars.Count && bars[bEnd + 1].Slot.PhysicalCoreOrdinal == phys)
+            {
+                bEnd++;
+            }
+            if (bEnd > bStart && bars[bStart].Slot.HasSmt)
+            {
+                brackets.Add(new SmtBracketSpan(
+                    bars[bStart].LeftX,
+                    bars[bEnd].LeftX + bars[bEnd].Width,
+                    bars[bStart].Slot.Kind));
+            }
+            bStart = bEnd + 1;
+        }
+
+        return new TopologyBarStripLayout(bars, dividers, brackets);
+    }
+
+    internal static string FormatCoreTooltip(LogicalCoreSlot slot, float totalPct)
+    {
+        string kindLabel = slot.Kind switch
+        {
+            CpuCoreKind.Performance => $"P核 {slot.KindCoreOrdinal}",
+            CpuCoreKind.Efficiency => $"E核 {slot.KindCoreOrdinal}",
+            CpuCoreKind.LowPowerEfficiency => $"LP-E核 {slot.KindCoreOrdinal}",
+            _ => $"核心 {slot.KindCoreOrdinal}"
+        };
+
+        if (slot.HasSmt)
+        {
+            string threadLabel = slot.SmtThreadIndex == 0 ? "主线程" : "超线程";
+            return $"{kindLabel} {threadLabel}：{totalPct:0}%";
+        }
+
+        return $"{kindLabel}：{totalPct:0}%";
+    }
+
+    private Brush ResolveCoreKindBaseBrush(CpuCoreKind kind) =>
+        kind switch
+        {
+            CpuCoreKind.Efficiency => _palette.IntelColor,
+            CpuCoreKind.LowPowerEfficiency => _palette.NetDownColor,
+            _ => _palette.CpuColor
+        };
+
+    private Canvas BuildTopologyCoreBarStrip(
+        IReadOnlyList<LogicalCoreSlot> slots,
+        IReadOnlyList<CoreLoadSample> loads,
+        double width,
+        double height)
+    {
+        var canvas = new Canvas
+        {
+            Width = width,
+            Height = height,
+            ClipToBounds = true
+        };
+
+        var layout = ComputeTopologyBarLayout(slots, width);
+        if (layout.Bars.Count == 0) return canvas;
+
+        bool drawSmtBrackets = layout.SmtBrackets.Count > 0 && height >= 24.0;
+        double barAreaH = drawSmtBrackets ? height - 3.5 : height;
+
+        // 1. 绘制 P 核 / E 核 / LP-E 核之间的竖向分隔细线
+        foreach (double divX in layout.GroupDividerXs)
+        {
+            double snappedX = Math.Round(divX) + 0.5;
+            canvas.Children.Add(new Line
+            {
+                X1 = snappedX,
+                X2 = snappedX,
+                Y1 = 2.0,
+                Y2 = Math.Max(4.0, barAreaH - 2.0),
+                Stroke = _palette.ShellBorder,
+                StrokeThickness = 1.0,
+                Opacity = 0.75,
+                IsHitTestVisible = false
+            });
+        }
+
+        // 2. 绘制各逻辑线程柱体（P 核蓝 / E 核青蓝与下方频率条呼应，超线程副线程半透明区分）
+        for (int i = 0; i < layout.Bars.Count; i++)
+        {
+            var bar = layout.Bars[i];
+            var slot = bar.Slot;
+            float totalPct = slot.LogicalIndex >= 0 && slot.LogicalIndex < loads.Count
+                ? Math.Clamp(loads[slot.LogicalIndex].TotalPercent, 0f, 100f)
+                : 0f;
+
+            double radius = Math.Min(2.0, bar.Width / 2.2);
+            bool isSmtSibling = slot.HasSmt && slot.SmtThreadIndex > 0;
+
+            var track = new Border
+            {
+                Width = bar.Width,
+                Height = barAreaH,
+                CornerRadius = new CornerRadius(radius),
+                Background = _palette.TrackBg,
+                Opacity = isSmtSibling ? 0.68 : 1.0,
+                ToolTip = FormatCoreTooltip(slot, totalPct)
+            };
+            ToolTipService.SetInitialShowDelay(track, 120);
+            Canvas.SetLeft(track, bar.LeftX);
+            Canvas.SetTop(track, 0);
+            canvas.Children.Add(track);
+
+            double barH = barAreaH * (totalPct / 100.0);
+            if (barH >= 0.8)
+            {
+                double h = Math.Max(2.0, barH);
+                Brush fill = totalPct >= 90f ? _palette.DangerText
+                    : totalPct >= 75f ? _palette.WarnText
+                    : ResolveCoreKindBaseBrush(slot.Kind);
+                var rect = new Border
+                {
+                    Width = bar.Width,
+                    Height = h,
+                    CornerRadius = new CornerRadius(radius),
+                    Background = fill,
+                    Opacity = isSmtSibling ? 0.58 : 1.0,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(rect, bar.LeftX);
+                Canvas.SetTop(rect, barAreaH - h);
+                canvas.Children.Add(rect);
+            }
+        }
+
+        // 3. 在每对 SMT 超线程底部绘制极细核分组连线，直观标识同属一颗物理核心
+        if (drawSmtBrackets)
+        {
+            foreach (var bracket in layout.SmtBrackets)
+            {
+                var line = new Border
+                {
+                    Width = Math.Max(2.0, bracket.RightX - bracket.LeftX),
+                    Height = 1.5,
+                    CornerRadius = new CornerRadius(0.75),
+                    Background = ResolveCoreKindBaseBrush(bracket.Kind),
+                    Opacity = 0.42,
+                    IsHitTestVisible = false
+                };
+                Canvas.SetLeft(line, bracket.LeftX);
+                Canvas.SetTop(line, height - 1.5);
+                canvas.Children.Add(line);
+            }
+        }
+
+        return canvas;
+    }
+
+    private Canvas BuildUniformCoreBarStrip(IReadOnlyList<CoreLoadSample> loads, double width, double height)
     {
         var canvas = new Canvas
         {
@@ -1428,7 +1740,8 @@ public partial class DetailPopoverWindow : Window
                     Width = barW,
                     Height = h,
                     CornerRadius = new CornerRadius(radius),
-                    Background = fill
+                    Background = fill,
+                    IsHitTestVisible = false
                 };
                 Canvas.SetLeft(rect, x);
                 Canvas.SetTop(rect, height - h);

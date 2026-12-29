@@ -597,4 +597,81 @@ public sealed class SensorAndThemeContractTests
         // 靠右停靠：托盘左缘 1620 - 宽 600 = 1020（严格扣除 300px 托盘区，无死区累积）
         Assert.Equal(1020, TaskbarChildHost.ComputeMaxOffsetPx(tb, TaskbarDockAlignment.Right, widthPx: 600));
     }
+
+    [Fact]
+    public void CpuTopologyProvider_ClassifiesHybrid14900K_125H_AndHomogeneousSmtCleanly()
+    {
+        // 1. 14900K: 8 颗超线程 P 核 (Eff=1) + 16 颗单线程 E 核 (Eff=0)
+        var raw14900K = new List<CpuTopologyProvider.RawPhysicalCore>();
+        for (int p = 0; p < 8; p++)
+            raw14900K.Add(new CpuTopologyProvider.RawPhysicalCore(1, true, [(0, p * 2), (0, p * 2 + 1)]));
+        for (int e = 0; e < 16; e++)
+            raw14900K.Add(new CpuTopologyProvider.RawPhysicalCore(0, false, [(0, 16 + e)]));
+
+        var topo14900K = CpuTopologyProvider.BuildTopology(raw14900K);
+        Assert.True(topo14900K.IsHybrid);
+        Assert.True(topo14900K.HasSmt);
+        Assert.Equal("8P16T + 16E", topo14900K.SummaryLabel);
+        Assert.Equal(32, topo14900K.DisplaySlots.Count);
+        Assert.Equal(CpuCoreKind.Performance, topo14900K.DisplaySlots[0].Kind);
+        Assert.Equal(0, topo14900K.DisplaySlots[0].SmtThreadIndex);
+        Assert.Equal(1, topo14900K.DisplaySlots[1].SmtThreadIndex);
+        Assert.Equal(CpuCoreKind.Efficiency, topo14900K.DisplaySlots[16].Kind);
+        Assert.False(topo14900K.DisplaySlots[16].HasSmt);
+
+        // 验证 296 DIP 布局无溢出且含 1 条 P/E 分隔线与 8 条 SMT 配对底线
+        var layout = DetailPopoverWindow.ComputeTopologyBarLayout(topo14900K.DisplaySlots, 296.0);
+        Assert.Equal(32, layout.Bars.Count);
+        Assert.Single(layout.GroupDividerXs);
+        Assert.Equal(8, layout.SmtBrackets.Count);
+        Assert.InRange(layout.Bars[^1].LeftX + layout.Bars[^1].Width, 295.0, 296.1);
+
+        // 2. Core Ultra 5 125H 三档混合（4P8T + 8E + 2LPE）
+        var raw125H = new List<CpuTopologyProvider.RawPhysicalCore>();
+        for (int p = 0; p < 4; p++)
+            raw125H.Add(new CpuTopologyProvider.RawPhysicalCore(2, true, [(0, p * 2), (0, p * 2 + 1)]));
+        for (int e = 0; e < 8; e++)
+            raw125H.Add(new CpuTopologyProvider.RawPhysicalCore(1, false, [(0, 8 + e)]));
+        for (int l = 0; l < 2; l++)
+            raw125H.Add(new CpuTopologyProvider.RawPhysicalCore(0, false, [(0, 16 + l)]));
+
+        var topo125H = CpuTopologyProvider.BuildTopology(raw125H);
+        Assert.Equal("4P8T + 8E + 2LPE", topo125H.SummaryLabel);
+        var layout125H = DetailPopoverWindow.ComputeTopologyBarLayout(topo125H.DisplaySlots, 296.0);
+        Assert.Equal(2, layout125H.GroupDividerXs.Count);
+        Assert.Equal(4, layout125H.SmtBrackets.Count);
+
+        // 3. 均质 8 核 16 线程 AMD Ryzen（全部 Eff=0，不拆分 P/E 但保留超线程成对）
+        var rawRyzen = new List<CpuTopologyProvider.RawPhysicalCore>();
+        for (int c = 0; c < 8; c++)
+            rawRyzen.Add(new CpuTopologyProvider.RawPhysicalCore(0, true, [(0, c * 2), (0, c * 2 + 1)]));
+
+        var topoRyzen = CpuTopologyProvider.BuildTopology(rawRyzen);
+        Assert.False(topoRyzen.IsHybrid);
+        Assert.True(topoRyzen.HasSmt);
+        Assert.Equal("8核 16线程", topoRyzen.SummaryLabel);
+        var layoutRyzen = DetailPopoverWindow.ComputeTopologyBarLayout(topoRyzen.DisplaySlots, 296.0);
+        Assert.Empty(layoutRyzen.GroupDividerXs);
+        Assert.Equal(8, layoutRyzen.SmtBrackets.Count);
+
+        // 4. ToolTip 文案检查
+        Assert.Equal("P核 0 主线程：82%", DetailPopoverWindow.FormatCoreTooltip(topo14900K.DisplaySlots[0], 82f));
+        Assert.Equal("P核 0 超线程：14%", DetailPopoverWindow.FormatCoreTooltip(topo14900K.DisplaySlots[1], 14f));
+        Assert.Equal("E核 0：44%", DetailPopoverWindow.FormatCoreTooltip(topo14900K.DisplaySlots[16], 44f));
+    }
+
+    [Fact]
+    public void DetailPopoverWindow_SplitSlotsIntoRows_NeverSplitsSmtPairAcrossRows()
+    {
+        var raw64T = new List<CpuTopologyProvider.RawPhysicalCore>();
+        for (int c = 0; c < 32; c++)
+            raw64T.Add(new CpuTopologyProvider.RawPhysicalCore(0, true, [(0, c * 2), (0, c * 2 + 1)]));
+
+        var topo = CpuTopologyProvider.BuildTopology(raw64T);
+        var rows = DetailPopoverWindow.SplitSlotsIntoRows(topo.DisplaySlots, targetRows: 2);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(64, rows.Sum(r => r.Count));
+        // 每行末尾与下一行首部绝不共享同一个物理核
+        Assert.NotEqual(rows[0][^1].PhysicalCoreOrdinal, rows[1][0].PhysicalCoreOrdinal);
+    }
 }
