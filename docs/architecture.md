@@ -42,7 +42,7 @@ flowchart LR
 ## 窗口层级、停靠与生命周期
 
 - **物理像素精确定位**：常驻条通过 [TaskbarTracker.cs](../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs) 读取目标显示器任务栏句柄（主屏 `Shell_TrayWnd`、副屏 `Shell_SecondaryTrayWnd`）、有效 DPI 与托盘左缘（`TrayNotifyWnd` / `ClockButton`），直接以 `SetWindowPos` 写入物理坐标，规避跨 DPI 多屏下 WPF 逻辑坐标偏移。
-- **左右双锚点、三套样式与固定槽宽**：靠左模式锚定任务栏左缘，靠右模式锚定托盘左缘并在 `SizeChanged` 时即时重算。内置三套共享数据快照的外观预设（标准仪表槽 `118/122/68 DIP`、醒目大字 `98/106/74 DIP`、极简窄栏 `68/68/62 DIP`），全部采用整数像素字号与同色系高不透明底面，硬件休眠切换与数值跳变均不引起宽度位移或文字发虚。
-- **层级保活与全屏避让**：常驻条带 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，仅针对当前显示器检测全屏覆盖，不误伤多屏另一侧。借助 `explorer.exe` 进程级事件钩子在缩略图预览抬升任务栏时定向回位，并监听 `TaskbarCreated` 在 Explorer 重启后自动重挂钩子与贴合（详规见[任务栏层级与悬浮](knowledge/taskbar-zorder-and-hover.md)）。
+- **左右双锚点、版式与配色解耦**：靠左模式锚定任务栏左缘，靠右模式锚定托盘左缘并在 `SizeChanged` 时即时重算。外观版式（标准仪表槽 `118/122/68 DIP`、醒目大字 `98/106/74 DIP`、极简窄栏 `72/68/62 DIP`）与配色主题（实心彩标、墨曜深舱、全彩语义、赛博冷青）解耦自由组合；全部采用整数像素字号与高不透明实底，详情面板同步匹配深色主题极性，硬件休眠切换与数值跳变均不引起宽度位移。
+- **零闪层级保活与全屏避让**：常驻条带 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，仅针对同屏非壳层、非工具窗、非 Cloaked 的真实全屏应用避让（排除 Alt+Tab 切换器、开始菜单、搜索与输入法覆盖层误判）。在 UI 线程同步响应前台切换、`Switch/Minimize` 与 `explorer.exe` 捕获/弹窗事件，直接单次 `SetWindowPos(HWND_TOPMOST, SWP_NOCOPYBITS | SWP_NOSENDCHANGING)` 拉回并辅以 20 ms 短脉冲补校与 200 ms 零开销巡检兜底，监听 `TaskbarCreated` 在 Explorer 重启后自动恢复（详规见[任务栏层级与悬浮](knowledge/taskbar-zorder-and-hover.md)）。
 - **零托盘与按需展开**：右键统一调用 Win32 原生菜单 [NativeContextMenu.cs](../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs)；左键点击唤起可激活的 `DetailPopoverWindow` 并立即补采一帧 `includeDetails: true` 扩展数据。无托盘状态下靠“禁止隐藏最后一项”与命名事件二次双击唤出保证永不失联（详规见[原生菜单与浮层焦点](knowledge/native-menu-and-popover-focus.md)）。
 - **开机静默提权自启**：[StartupManager.cs](../src/TaskbarMonitor/Taskbar/StartupManager.cs) 通过 `schtasks.exe` 导入计划任务 XML（`HighestAvailable`、`DisallowStartIfOnBatteries=false`、`StopIfGoingOnBatteries=false`、`ExecutionTimeLimit=PT0S`、登录后延迟 5 秒），兼顾笔记本电池启动与无 UAC 静默自启。

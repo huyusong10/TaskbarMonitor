@@ -37,6 +37,7 @@ public partial class App : Application
     private volatile bool _isDetailOpen;
     // 缓存开机自启状态，避免每次右键弹出菜单在 UI 线程同步拉起 schtasks.exe 导致严重卡顿
     private volatile bool _isStartupEnabled;
+    private int _envRefreshPending;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -151,13 +152,26 @@ public partial class App : Application
 
     private void OnEnvironmentChanged()
     {
-        Dispatcher.BeginInvoke(() => _overlayWindow.RefreshThemeAndPosition(), DispatcherPriority.Background);
+        if (Interlocked.Exchange(ref _envRefreshPending, 1) != 0) return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            Interlocked.Exchange(ref _envRefreshPending, 0);
+            _overlayWindow.RefreshThemeAndPosition();
+        }, DispatcherPriority.Normal);
     }
 
     private void OnTaskbarZOrderPossiblyChanged()
     {
-        // 使用 Normal 优先级，绝不用 Send 抢占用户输入队列
-        Dispatcher.BeginInvoke(() => _overlayWindow.HandleTaskbarZOrderSignal(), DispatcherPriority.Normal);
+        // WINEVENT_OUTOFCONTEXT 已运行在 UI 线程上：直接同步执行微秒级 Z-order 纠偏，消除调度排队导致的可见闪烁
+        if (Dispatcher.CheckAccess())
+        {
+            _overlayWindow.HandleTaskbarZOrderSignalImmediate();
+        }
+        else
+        {
+            Dispatcher.BeginInvoke(() => _overlayWindow.HandleTaskbarZOrderSignalImmediate(), DispatcherPriority.Normal);
+        }
     }
 
     private void ToggleDetailPopover()
@@ -230,7 +244,17 @@ public partial class App : Application
     private void ShowNativeMenuAt(System.Drawing.Point screenPoint)
     {
         _detailPopover.HidePopover();
-        _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
+        // 右键菜单弹出期间暂停常驻条自动置顶，防止 Z-order 守卫把条体顶到系统菜单上方
+        _overlayWindow.SetZOrderGuardPaused(true);
+        try
+        {
+            _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
+        }
+        finally
+        {
+            _overlayWindow.SetZOrderGuardPaused(false);
+            _overlayWindow.HandleTaskbarZOrderSignalImmediate();
+        }
     }
 
     /// <summary>
@@ -357,6 +381,38 @@ public partial class App : Application
                 _config.Save();
                 _overlayWindow.RerenderCurrent();
             }, isChecked: _config.BarStyle == TaskbarBarStyle.Compact);
+        });
+
+        // 4. 配色主题（与版式解耦，4 套主题自由组合，默认实心彩标）
+        menu.AddSubMenu("配色主题", sub =>
+        {
+            sub.AddItem("实心彩标（高对比，默认）", () =>
+            {
+                _config.ColorTheme = TaskbarColorTheme.SolidBadge;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.ColorTheme == TaskbarColorTheme.SolidBadge);
+
+            sub.AddItem("墨曜深舱（深色强反差）", () =>
+            {
+                _config.ColorTheme = TaskbarColorTheme.Obsidian;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.ColorTheme == TaskbarColorTheme.Obsidian);
+
+            sub.AddItem("全彩语义（核心数字着色）", () =>
+            {
+                _config.ColorTheme = TaskbarColorTheme.SemanticColor;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.ColorTheme == TaskbarColorTheme.SemanticColor);
+
+            sub.AddItem("赛博冷青（深舱配顶光条）", () =>
+            {
+                _config.ColorTheme = TaskbarColorTheme.CyberCyan;
+                _config.Save();
+                _overlayWindow.RerenderCurrent();
+            }, isChecked: _config.ColorTheme == TaskbarColorTheme.CyberCyan);
         });
 
         // 4. 刷新频率

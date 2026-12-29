@@ -174,9 +174,13 @@ public partial class DetailPopoverWindow : Window
         };
     }
 
+    private bool ShouldUseLightPopover() =>
+        TaskbarTracker.IsSystemTaskbarLightTheme() &&
+        _config.ColorTheme is not (TaskbarColorTheme.Obsidian or TaskbarColorTheme.CyberCyan);
+
     public void ShowAnchoredTo(OverlayBarWindow anchor, HardwareSnapshot? snapshot)
     {
-        ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
+        ApplyTheme(ShouldUseLightPopover());
         if (snapshot is not null)
         {
             RenderSnapshot(snapshot);
@@ -220,7 +224,7 @@ public partial class DetailPopoverWindow : Window
     public void UpdateIfOpen(HardwareSnapshot snapshot, OverlayBarWindow anchor)
     {
         if (!IsOpen) return;
-        ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
+        ApplyTheme(ShouldUseLightPopover());
         RenderSnapshot(snapshot);
         UpdateLayout();
         PositionAboveAnchor(anchor);

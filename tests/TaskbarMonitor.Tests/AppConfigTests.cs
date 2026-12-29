@@ -25,6 +25,7 @@ public sealed class AppConfigTests : IDisposable
             ShowNet = false,
             DockAlignment = TaskbarDockAlignment.Right,
             BarStyle = TaskbarBarStyle.Compact,
+            ColorTheme = TaskbarColorTheme.SemanticColor,
             RefreshIntervalMs = 2000,
             HighTempThresholdC = 85,
             HideOnFullscreen = false,
@@ -42,6 +43,7 @@ public sealed class AppConfigTests : IDisposable
         Assert.False(loaded.ShowNet);
         Assert.Equal(TaskbarDockAlignment.Right, loaded.DockAlignment);
         Assert.Equal(TaskbarBarStyle.Compact, loaded.BarStyle);
+        Assert.Equal(TaskbarColorTheme.SemanticColor, loaded.ColorTheme);
         Assert.Equal(2000, loaded.RefreshIntervalMs);
         Assert.Equal(85, loaded.HighTempThresholdC);
         Assert.False(loaded.HideOnFullscreen);
@@ -69,6 +71,7 @@ public sealed class AppConfigTests : IDisposable
         Assert.Equal(1000, cfg.RefreshIntervalMs);
         Assert.Equal(80, cfg.HighTempThresholdC);
         Assert.Equal(8, cfg.HorizontalOffsetDip);
+        Assert.Equal(TaskbarColorTheme.SolidBadge, cfg.ColorTheme);
     }
 
     [Fact]

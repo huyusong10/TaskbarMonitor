@@ -20,6 +20,30 @@ public enum TaskbarBarStyle
     Compact
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TaskbarColorTheme
+{
+    /// <summary>
+    /// 主题 2（默认）：洁净高对比底面 + 实心高饱和硬件标签，自动适配浅深色任务栏
+    /// </summary>
+    SolidBadge,
+
+    /// <summary>
+    /// 主题 1：深色墨曜反差舱，无视浅深任务栏保持深邃高反差
+    /// </summary>
+    Obsidian,
+
+    /// <summary>
+    /// 主题 3：数据全彩语义流，核心数字按硬件类型上深饱和语义色
+    /// </summary>
+    SemanticColor,
+
+    /// <summary>
+    /// 主题 4：冷青赛博 HUD，深炭蓝底配顶部青绿渐变光条
+    /// </summary>
+    CyberCyan
+}
+
 /// <summary>
 /// 应用程序持久化配置，默认保存在 %LocalAppData%\TaskbarMonitor\config.json
 /// </summary>
@@ -49,6 +73,11 @@ public sealed class AppConfig
     /// 常驻条外观样式：Standard（标准仪表槽）、HighContrast（醒目大字）、Compact（极简窄栏）
     /// </summary>
     public TaskbarBarStyle BarStyle { get; set; } = TaskbarBarStyle.Standard;
+
+    /// <summary>
+    /// 常驻条配色主题：与版式解耦，默认实心彩标（主题 2）
+    /// </summary>
+    public TaskbarColorTheme ColorTheme { get; set; } = TaskbarColorTheme.SolidBadge;
 
     /// <summary>
     /// 采样刷新间隔（毫秒），默认 1000ms，避免高频轮询阻止 CPU 进入节能状态
@@ -136,6 +165,11 @@ public sealed class AppConfig
         if (!Enum.IsDefined(BarStyle))
         {
             BarStyle = TaskbarBarStyle.Standard;
+        }
+
+        if (!Enum.IsDefined(ColorTheme))
+        {
+            ColorTheme = TaskbarColorTheme.SolidBadge;
         }
 
         HiddenGpuIds = HiddenGpuIds is null

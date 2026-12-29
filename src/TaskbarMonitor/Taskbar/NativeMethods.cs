@@ -14,6 +14,10 @@ internal static class NativeMethods
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_NOCOPYBITS = 0x0100;
+    public const uint SWP_NOSENDCHANGING = 0x0400;
+
+    public const int DWMWA_CLOAKED = 14;
 
     public const uint GW_HWNDPREV = 3;
 
@@ -21,9 +25,16 @@ internal static class NativeMethods
     public const int OBJID_WINDOW = 0;
 
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+    public const uint EVENT_SYSTEM_CAPTURESTART = 0x0008;
+    public const uint EVENT_SYSTEM_CAPTUREEND = 0x0009;
+    public const uint EVENT_SYSTEM_SWITCHSTART = 0x0014;
+    public const uint EVENT_SYSTEM_SWITCHEND = 0x0015;
+    public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+    public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_SHOW = 0x8002;
     public const uint EVENT_OBJECT_HIDE = 0x8003;
     public const uint EVENT_OBJECT_REORDER = 0x8004;
+    public const uint EVENT_OBJECT_FOCUS = 0x8005;
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
 
@@ -151,6 +162,9 @@ internal static class NativeMethods
 
     [DllImport("shcore.dll")]
     public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
     [DllImport("user32.dll")]
     public static extern IntPtr SetWinEventHook(

@@ -14,11 +14,10 @@
         UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display">
 
-    <!-- 同色系高不透明柔光槽：兼顾 Win11 任务栏色彩融合与高锐度文字显示，无悬停变色干扰 -->
+    <!-- 高对比配色主题槽：支持 4 套独立主题色板与顶部光条，无悬停变色干扰 -->
     <Border x:Name="DockBorder"
             Height="38"
             Margin="0,5,0,5"
-            Padding="7,2,7,2"
             CornerRadius="6"
             BorderThickness="1"
             VerticalAlignment="Center"
@@ -26,8 +25,18 @@
             MouseLeftButtonUp="DockBorder_MouseLeftButtonUp"
             MouseMove="DockBorder_MouseMove"
             MouseRightButtonUp="DockBorder_MouseRightButtonUp">
-        <StackPanel x:Name="DevicesPanel"
-                    Orientation="Horizontal"
-                    VerticalAlignment="Center" />
+        <Grid>
+            <Border x:Name="TopAccentStrip"
+                    Height="2"
+                    Margin="3,0,3,0"
+                    CornerRadius="1"
+                    VerticalAlignment="Top"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False" />
+            <StackPanel x:Name="DevicesPanel"
+                        Margin="7,2,7,2"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center" />
+        </Grid>
     </Border>
 </Window>

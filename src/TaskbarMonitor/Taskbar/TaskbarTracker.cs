@@ -25,11 +25,14 @@ internal sealed class TaskbarTracker : IDisposable
     }
 
     private IntPtr _foregroundHook;
-    private IntPtr _explorerHook;
+    private IntPtr _switchMinimizeHook;
+    private IntPtr _explorerCaptureHook;
+    private IntPtr _explorerObjectHook;
     private uint _hookedExplorerPid;
-    private long _lastExplorerSignalTickMs;
     private NativeMethods.WinEventDelegate? _foregroundCallback;
-    private NativeMethods.WinEventDelegate? _explorerCallback;
+    private NativeMethods.WinEventDelegate? _switchMinimizeCallback;
+    private NativeMethods.WinEventDelegate? _explorerCaptureCallback;
+    private NativeMethods.WinEventDelegate? _explorerObjectCallback;
 
     public event Action? EnvironmentChanged;
     public event Action? TaskbarZOrderPossiblyChanged;
@@ -49,6 +52,20 @@ internal sealed class TaskbarTracker : IDisposable
                 NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
         }
 
+        if (_switchMinimizeHook == IntPtr.Zero)
+        {
+            // 监听 Alt+Tab 切窗与点任务栏最小化/还原，覆盖不触发 foreground 变更的壳层切换路径
+            _switchMinimizeCallback = OnSwitchOrMinimizeEvent;
+            _switchMinimizeHook = NativeMethods.SetWinEventHook(
+                NativeMethods.EVENT_SYSTEM_SWITCHSTART,
+                NativeMethods.EVENT_SYSTEM_MINIMIZEEND,
+                IntPtr.Zero,
+                _switchMinimizeCallback,
+                0,
+                0,
+                NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+        }
+
         EnsureExplorerHookAttached();
 
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
@@ -61,27 +78,52 @@ internal sealed class TaskbarTracker : IDisposable
         if (primaryTaskbar == IntPtr.Zero) return;
 
         _ = NativeMethods.GetWindowThreadProcessId(primaryTaskbar, out uint explorerPid);
-        if (explorerPid == 0 || (explorerPid == _hookedExplorerPid && _explorerHook != IntPtr.Zero))
+        if (explorerPid == 0 || (explorerPid == _hookedExplorerPid && _explorerObjectHook != IntPtr.Zero && _explorerCaptureHook != IntPtr.Zero))
         {
             return;
         }
 
-        if (_explorerHook != IntPtr.Zero)
-        {
-            NativeMethods.UnhookWinEvent(_explorerHook);
-            _explorerHook = IntPtr.Zero;
-        }
+        UnhookExplorerHooks();
 
-        _explorerCallback = OnExplorerWindowEvent;
-        _explorerHook = NativeMethods.SetWinEventHook(
-            NativeMethods.EVENT_OBJECT_SHOW,
-            NativeMethods.EVENT_OBJECT_REORDER,
+        // 订阅 explorer.exe 的鼠标捕获起止事件：点击任务栏应用图标切窗瞬间即可微秒级纠偏，不丢事件
+        _explorerCaptureCallback = OnExplorerCaptureEvent;
+        _explorerCaptureHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_SYSTEM_CAPTURESTART,
+            NativeMethods.EVENT_SYSTEM_CAPTUREEND,
             IntPtr.Zero,
-            _explorerCallback,
+            _explorerCaptureCallback,
             explorerPid,
             0,
             NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
-        _hookedExplorerPid = _explorerHook != IntPtr.Zero ? explorerPid : 0;
+
+        _explorerObjectCallback = OnExplorerObjectEvent;
+        _explorerObjectHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_OBJECT_SHOW,
+            NativeMethods.EVENT_OBJECT_FOCUS,
+            IntPtr.Zero,
+            _explorerObjectCallback,
+            explorerPid,
+            0,
+            NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS);
+
+        _hookedExplorerPid = (_explorerObjectHook != IntPtr.Zero || _explorerCaptureHook != IntPtr.Zero) ? explorerPid : 0;
+    }
+
+    private void UnhookExplorerHooks()
+    {
+        if (_explorerCaptureHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_explorerCaptureHook);
+            _explorerCaptureHook = IntPtr.Zero;
+            _explorerCaptureCallback = null;
+        }
+        if (_explorerObjectHook != IntPtr.Zero)
+        {
+            NativeMethods.UnhookWinEvent(_explorerObjectHook);
+            _explorerObjectHook = IntPtr.Zero;
+            _explorerObjectCallback = null;
+        }
+        _hookedExplorerPid = 0;
     }
 
     private void OnForegroundEvent(
@@ -93,10 +135,41 @@ internal sealed class TaskbarTracker : IDisposable
         uint dwEventThread,
         uint dwmsEventTime)
     {
+        // WINEVENT_OUTOFCONTEXT 回调本身就在 UI 线程执行：先同步做微秒级 Z-order 纠偏，再异步合并环境检查
+        TaskbarZOrderPossiblyChanged?.Invoke();
         EnvironmentChanged?.Invoke();
     }
 
-    private void OnExplorerWindowEvent(
+    private void OnSwitchOrMinimizeEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        TaskbarZOrderPossiblyChanged?.Invoke();
+        if (eventType is NativeMethods.EVENT_SYSTEM_SWITCHEND or NativeMethods.EVENT_SYSTEM_MINIMIZEEND)
+        {
+            EnvironmentChanged?.Invoke();
+        }
+    }
+
+    private void OnExplorerCaptureEvent(
+        IntPtr hWinEventHook,
+        uint eventType,
+        IntPtr hwnd,
+        int idObject,
+        int idChild,
+        uint dwEventThread,
+        uint dwmsEventTime)
+    {
+        // EnsureAboveTaskbar 在未被压住时仅做一次 GetWindow 链巡检即返回，零 SetWindowPos 开销，无需 80ms 丢事件节流
+        TaskbarZOrderPossiblyChanged?.Invoke();
+    }
+
+    private void OnExplorerObjectEvent(
         IntPtr hWinEventHook,
         uint eventType,
         IntPtr hwnd,
@@ -107,17 +180,14 @@ internal sealed class TaskbarTracker : IDisposable
     {
         if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
 
-        // 仅放行任务栏与任务栏浮层相关类名，过滤资源管理器文件窗口与桌面图标的大量无关事件风暴
+        // 仅放行任务栏与任务栏浮层相关类名，过滤文件资源管理器窗口与桌面图标事件风暴
         string cls = NativeMethods.GetWindowClassName(hwnd);
-        if (cls is not ("Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "TaskListThumbnailWnd" or "Xaml_WindowedPopupClass" or "Windows.UI.Core.CoreWindow"))
+        if (cls is not ("Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "TaskListThumbnailWnd"
+            or "Xaml_WindowedPopupClass" or "Windows.UI.Core.CoreWindow"
+            or "Windows.UI.Composition.DesktopWindowContentBridge" or "Shell_InputSwitchTopLevelWindow"))
         {
             return;
         }
-
-        // 80ms 节流，避免连续动画帧阻塞 UI 线程鼠标输入
-        long now = Environment.TickCount64;
-        if (now - _lastExplorerSignalTickMs < 80) return;
-        _lastExplorerSignalTickMs = now;
 
         TaskbarZOrderPossiblyChanged?.Invoke();
     }
@@ -275,7 +345,24 @@ internal sealed class TaskbarTracker : IDisposable
         }
 
         string className = NativeMethods.GetWindowClassName(fg);
-        if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+        // 排除桌面、任务栏、Alt+Tab 切换器、开始菜单、搜索与输入法覆盖层：
+        // 这些 Win11 壳层窗口的矩形常占满全屏，不能误判为全屏游戏/视频，否则切窗口必闪
+        if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+            or "XamlExplorerHostIslandWindow" or "MultitaskingViewFrame" or "TaskSwitcherWnd"
+            or "ForegroundStaging" or "Windows.UI.Core.CoreWindow"
+            or "Shell_InputSwitchTopLevelWindow" or "NarratorHelperWindow")
+        {
+            return false;
+        }
+
+        // 排除工具窗与被 DWM 隐藏（Cloaked）的挂起窗口，避免辅助浮层或幽灵 UWP 窗触发误隐藏
+        nint exStyle = NativeMethods.GetWindowLongPtr(fg, NativeMethods.GWL_EXSTYLE);
+        if ((exStyle & NativeMethods.WS_EX_TOOLWINDOW) != 0)
+        {
+            return false;
+        }
+
+        if (NativeMethods.DwmGetWindowAttribute(fg, NativeMethods.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
         {
             return false;
         }
@@ -312,30 +399,22 @@ internal sealed class TaskbarTracker : IDisposable
         return false;
     }
 
-    public static void EnsureAboveTaskbar(IntPtr overlayHwnd, IntPtr taskbarHwnd)
+    public static bool EnsureAboveTaskbar(IntPtr overlayHwnd, IntPtr taskbarHwnd)
     {
-        if (overlayHwnd == IntPtr.Zero || taskbarHwnd == IntPtr.Zero) return;
-        if (!IsWindowAbove(taskbarHwnd, overlayHwnd)) return;
+        if (overlayHwnd == IntPtr.Zero || taskbarHwnd == IntPtr.Zero) return false;
+        if (!IsWindowAbove(taskbarHwnd, overlayHwnd)) return false;
 
-        IntPtr prevOfTaskbar = NativeMethods.GetWindow(taskbarHwnd, NativeMethods.GW_HWNDPREV);
-        IntPtr insertAfter = (prevOfTaskbar != IntPtr.Zero && prevOfTaskbar != overlayHwnd)
-            ? prevOfTaskbar
-            : NativeMethods.HWND_TOPMOST;
-
+        // 直接置顶到 ZBID_DESKTOP 的 HWND_TOPMOST，并用 SWP_NOCOPYBITS | SWP_NOSENDCHANGING 消除位图拷贝闪烁：
+        // 不能插在 GetWindow(taskbar, GW_HWNDPREV) 后方，因为实测该句柄常是 Shell_TrayWnd 拥有的 tooltips/popup，
+        // 把常驻条夹进 owner 组内部会导致 Win32 每次刷新任务栏时把 Shell_TrayWnd 重新顶回常驻条上方。
+        // Win11 开始菜单/搜索/控制中心位于更高系统 Z-order band，不会被普通 HWND_TOPMOST 遮挡。
         NativeMethods.SetWindowPos(
             overlayHwnd,
-            insertAfter,
+            NativeMethods.HWND_TOPMOST,
             0, 0, 0, 0,
-            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-
-        if (IsWindowAbove(taskbarHwnd, overlayHwnd))
-        {
-            NativeMethods.SetWindowPos(
-                overlayHwnd,
-                NativeMethods.HWND_TOPMOST,
-                0, 0, 0, 0,
-                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
-        }
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE
+            | NativeMethods.SWP_NOCOPYBITS | NativeMethods.SWP_NOSENDCHANGING);
+        return true;
     }
 
     private static bool IsWindowAbove(IntPtr candidateAbove, IntPtr reference)
@@ -364,12 +443,13 @@ internal sealed class TaskbarTracker : IDisposable
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
 
-        if (_explorerHook != IntPtr.Zero)
+        UnhookExplorerHooks();
+
+        if (_switchMinimizeHook != IntPtr.Zero)
         {
-            NativeMethods.UnhookWinEvent(_explorerHook);
-            _explorerHook = IntPtr.Zero;
-            _explorerCallback = null;
-            _hookedExplorerPid = 0;
+            NativeMethods.UnhookWinEvent(_switchMinimizeHook);
+            _switchMinimizeHook = IntPtr.Zero;
+            _switchMinimizeCallback = null;
         }
 
         if (_foregroundHook != IntPtr.Zero)
