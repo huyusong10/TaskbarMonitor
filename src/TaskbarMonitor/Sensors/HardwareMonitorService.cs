@@ -50,13 +50,11 @@ public sealed class HardwareMonitorService : IDisposable
     }
 
     /// <summary>
-    /// 供调用方在展开 CPU 详情前检查是否需要无锁预热一次差分基线
+    /// 供调用方判断 CPU 进程差分基线是否刚刚首次建立（用于非阻塞首帧返回后 160ms 后台补推一次 Top 5 进程）
     /// </summary>
-    public bool NeedsCpuDeltaWarmup() => _processSampler.NeedsCpuDeltaWarmup();
+    public bool NeedsCpuProcessBaseline() => _processSampler.NeedsProcessCpuBaseline();
 
-    public void CaptureCpuDeltaBaseline() => _processSampler.CaptureCpuBaseline();
-
-    public void ResetCpuDeltaBaseline() => _processSampler.ResetCpuBaseline();
+    public void ResetCpuProcessBaseline() => _processSampler.ResetProcessCpuBaseline();
 
     /// <summary>
     /// 采集整机硬件快照（按 detailScope 精准按需采集对应区域的深度指标与 Top 5 进程）。
@@ -77,6 +75,12 @@ public sealed class HardwareMonitorService : IDisposable
 
             long tick = isAdHocRefresh ? _tickIndex : _tickIndex++;
             bool rescanTopology = !isAdHocRefresh && (tick == 0 || (tick % TopologyRescanTicks == 0));
+
+            // 主节拍每拍顺手刷新极轻的每核负载基线（1.5KB 内核数组，耗时 < 0.05ms），确保点开 CPU 瞬间零等待
+            if (!isAdHocRefresh)
+            {
+                _processSampler.UpdatePerCoreLoadsTick();
+            }
 
             bool needCpuDetails = detailScope == DetailSectionKind.Cpu;
             bool needGpuDetails = detailScope == DetailSectionKind.Gpu;
@@ -100,10 +104,10 @@ public sealed class HardwareMonitorService : IDisposable
                 isAdHocRefresh: isAdHocRefresh,
                 includeDetails: needNetworkDetails);
 
-            // 按需补充 CPU 每核负载与 Top 5 进程（仅 CPU 分区展开时）
+            // 按需补充 CPU 每核负载（直接复用常驻缓存）与 Top 5 进程（仅 CPU 分区展开时）
             if (needCpuDetails && cpu is not null)
             {
-                var (perCoreLoads, topCpuProcs, procCount, threadCount) = _processSampler.SampleCpuDetails();
+                var (perCoreLoads, topCpuProcs, procCount, threadCount, _) = _processSampler.SampleCpuDetails();
                 var baseDetail = cpu.CpuDetail ?? new CpuDetailInfo(null, null, null, null, null, null, Environment.ProcessorCount, false);
                 cpu = cpu with
                 {

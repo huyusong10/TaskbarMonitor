@@ -1,37 +1,45 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using TaskbarMonitor.Formatting;
-using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Taskbar;
 
 namespace TaskbarMonitor.UI;
 
 /// <summary>
-/// iStat Menus 风格单区精准图形化详情面板：
-/// - 窄列垂直信息流（344 DIP 外框），锚定于被点击任务栏槽位的正上方；
-/// - 点击不同槽位原地无闪烁切换视图与锚点，支持 ← / → 方向键相邻切区；
-/// - 分别提供 CPU（240° 仪表 + 60s 曲线 + 每核负载柱阵 + Top 5 进程）、
-///   GPU（活跃单卡仪表 + 显存/引擎 + 显存 Top 5 进程；D3 休眠卡零唤醒极简状态卡）、
-///   RAM（三段堆叠条 + 60s 曲线 + 提交页/内核池 + 专用内存 Top 5 进程）、
-///   NET（60s 大尺寸镜像双向波形 + 会话累计流量 + 活动物理网卡 + 活跃 TCP 连接 Top 5）；
-/// - 弹窗收起期间零绘制与零额外采样。
+/// 统一四段定高 iStat Menus 风格单区详情面板：
+/// - 全部活跃分区（CPU / 活跃 GPU / RAM / NET）严格锁定相同外框尺寸（344x444 DIP，总窗 364x464 DIP）与三卡片纵向网格：
+///   卡片 1（116 DIP）：主读数 + 60 秒图形趋势；
+///   卡片 2（120 DIP）：硬件专属核心细分仪表；
+///   卡片 3（138 DIP）：锁定 5 行槽位的 Top 应用排行（不足 5 行安静留白，杜绝高度抖动）。
+/// - D3 休眠显卡采用精简定高小卡（344x148 DIP，总窗 364x168 DIP），零唤醒硬件。
+/// - 彻底移除弹窗内重复按钮（任务管理器与设置统一归入右键原生菜单），顶部只留徽标、型号与状态副标。
 /// </summary>
 public partial class DetailPopoverWindow : Window
 {
     private const double WindowWidthDip = 364.0;
+    private const double ShellWidthDip = 344.0;
     private const double InnerContentWidthDip = 320.0;
     private const double ChartInnerWidthDip = 296.0;
 
+    // 活跃四区统一锁定外框高度：Header(32) + Card1(124) + Card2(128) + Card3(138) + Padding(20) + Border(2) = 444 DIP
+    private const double ActiveShellHeightDip = 444.0;
+    private const double ActiveWindowHeightDip = 464.0;
+
+    // D3 休眠卡精简定高：Header(32) + SleepCard(94) + Padding(20) + Border(2) = 148 DIP
+    private const double SleepShellHeightDip = 148.0;
+    private const double SleepWindowHeightDip = 168.0;
+
+    private const double Card1HeightDip = 116.0;
+    private const double Card2HeightDip = 120.0;
+    private const double Card3HeightDip = 138.0;
+
     private readonly AppConfig _config;
-    private readonly Action<NativeMethods.POINT> _openSettingsMenu;
     private readonly Func<bool> _isPointerClickingOnBar;
     private readonly Action<BarSlotHitRegion?> _onActiveSlotChanged;
     private readonly Action<int> _onSwitchAdjacentSlot;
@@ -40,8 +48,10 @@ public partial class DetailPopoverWindow : Window
     private bool _hasShownOnce;
     private DashboardThemeKey? _lastThemeKey;
     private BarSlotHitRegion? _activeSlot;
+    private double _currentWindowHeightDip = ActiveWindowHeightDip;
     private int _lastPosX = int.MinValue;
     private int _lastPosY = int.MinValue;
+    private int _lastPosH = int.MinValue;
     private long _lastActivatedTickMs;
     private long _lastDeactivatedTickMs;
     private DashboardPalette _palette = DashboardPalette.Light;
@@ -62,15 +72,11 @@ public partial class DetailPopoverWindow : Window
         Brush CardBg,
         Brush CardBorder,
         Brush PillBg,
-        Brush ButtonBg,
-        Brush ButtonBorder,
         Brush TextMain,
         Brush TextSub,
         Brush TextMuted,
         Brush TrackBg,
         Brush GridLine,
-        Brush WarnBg,
-        Brush WarnBorder,
         Brush WarnText,
         Brush DangerText,
         Brush BadgeSolidFg,
@@ -94,16 +100,12 @@ public partial class DetailPopoverWindow : Window
             TopAccent: null,
             CardBg: B(0xFF, 0xFF, 0xFF, 0xFF),
             CardBorder: B(0x18, 0x0F, 0x17, 0x2A),
-            PillBg: B(0x10, 0x0F, 0x17, 0x2A),
-            ButtonBg: B(0xE8, 0xFF, 0xFF, 0xFF),
-            ButtonBorder: B(0x22, 0x0F, 0x17, 0x2A),
+            PillBg: B(0x0E, 0x0F, 0x17, 0x2A),
             TextMain: B(0xFF, 0x0F, 0x17, 0x2A),
             TextSub: B(0xFF, 0x33, 0x41, 0x55),
             TextMuted: B(0xFF, 0x64, 0x74, 0x8B),
             TrackBg: B(0x1A, 0x0F, 0x17, 0x2A),
             GridLine: B(0x12, 0x0F, 0x17, 0x2A),
-            WarnBg: B(0x22, 0xD9, 0x77, 0x06),
-            WarnBorder: B(0x45, 0xD9, 0x77, 0x06),
             WarnText: B(0xFF, 0xD9, 0x53, 0x00),
             DangerText: B(0xFF, 0xDC, 0x26, 0x26),
             BadgeSolidFg: B(0xFF, 0xFF, 0xFF, 0xFF),
@@ -127,16 +129,12 @@ public partial class DetailPopoverWindow : Window
             TopAccent: null,
             CardBg: B(0x0E, 0xFF, 0xFF, 0xFF),
             CardBorder: B(0x18, 0xFF, 0xFF, 0xFF),
-            PillBg: B(0x14, 0xFF, 0xFF, 0xFF),
-            ButtonBg: B(0x16, 0xFF, 0xFF, 0xFF),
-            ButtonBorder: B(0x26, 0xFF, 0xFF, 0xFF),
+            PillBg: B(0x12, 0xFF, 0xFF, 0xFF),
             TextMain: B(0xFF, 0xF8, 0xFA, 0xFC),
             TextSub: B(0xFF, 0xCB, 0xD5, 0xE1),
             TextMuted: B(0xFF, 0x88, 0x99, 0xB0),
             TrackBg: B(0x20, 0xFF, 0xFF, 0xFF),
             GridLine: B(0x14, 0xFF, 0xFF, 0xFF),
-            WarnBg: B(0x24, 0xFB, 0xBF, 0x24),
-            WarnBorder: B(0x45, 0xFB, 0xBF, 0x24),
             WarnText: B(0xFF, 0xFB, 0xBF, 0x24),
             DangerText: B(0xFF, 0xFB, 0x71, 0x85),
             BadgeSolidFg: B(0xFF, 0xFF, 0xFF, 0xFF),
@@ -160,16 +158,12 @@ public partial class DetailPopoverWindow : Window
             TopAccent: GradH3(Color.FromRgb(0x06, 0xB6, 0xD4), Color.FromRgb(0x2D, 0xD4, 0xBF), Color.FromRgb(0x34, 0xD3, 0x99)),
             CardBg: B(0x0E, 0x2D, 0xD4, 0xBF),
             CardBorder: B(0x28, 0x2D, 0xD4, 0xBF),
-            PillBg: B(0x1A, 0x2D, 0xD4, 0xBF),
-            ButtonBg: B(0x16, 0x2D, 0xD4, 0xBF),
-            ButtonBorder: B(0x38, 0x2D, 0xD4, 0xBF),
+            PillBg: B(0x18, 0x2D, 0xD4, 0xBF),
             TextMain: B(0xFF, 0xEC, 0xFE, 0xFF),
             TextSub: B(0xFF, 0xA5, 0xF3, 0xFC),
             TextMuted: B(0xFF, 0x64, 0x8B, 0x96),
             TrackBg: B(0x29, 0x2D, 0xD4, 0xBF),
             GridLine: B(0x1C, 0x2D, 0xD4, 0xBF),
-            WarnBg: B(0x24, 0xFB, 0xBF, 0x24),
-            WarnBorder: B(0x45, 0xFB, 0xBF, 0x24),
             WarnText: B(0xFF, 0xFB, 0xBF, 0x24),
             DangerText: B(0xFF, 0xFB, 0x71, 0x85),
             BadgeSolidFg: B(0xFF, 0x06, 0x20, 0x28),
@@ -221,13 +215,11 @@ public partial class DetailPopoverWindow : Window
 
     internal DetailPopoverWindow(
         AppConfig config,
-        Action<NativeMethods.POINT> openSettingsMenu,
         Func<bool> isPointerClickingOnBar,
         Action<BarSlotHitRegion?> onActiveSlotChanged,
         Action<int> onSwitchAdjacentSlot)
     {
         _config = config;
-        _openSettingsMenu = openSettingsMenu;
         _isPointerClickingOnBar = isPointerClickingOnBar;
         _onActiveSlotChanged = onActiveSlotChanged;
         _onSwitchAdjacentSlot = onSwitchAdjacentSlot;
@@ -248,14 +240,11 @@ public partial class DetailPopoverWindow : Window
         base.OnDeactivated(e);
         if (!IsOpen) return;
 
-        // 刚打开或切区重激活的 150ms 内忽略系统瞬态焦点波动
         if ((Environment.TickCount64 - _lastActivatedTickMs) < 150)
         {
             return;
         }
 
-        // 若鼠标此刻正按在任务栏常驻条内，把关闭/切区决策权交给 TaskbarChildHost 的 WM_LBUTTONUP，
-        // 避免点击另一槽位时先隐藏再重开产生闪烁
         if (_isPointerClickingOnBar())
         {
             return;
@@ -285,28 +274,8 @@ public partial class DetailPopoverWindow : Window
         }
     }
 
-    private void TaskMgrButton_Click(object sender, RoutedEventArgs e)
-    {
-        try
-        {
-            HidePopover();
-            Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Warn("启动任务管理器失败", ex);
-        }
-    }
-
-    private void SettingsButton_Click(object sender, RoutedEventArgs e)
-    {
-        var pt = NativeMethods.GetCursorScreenPosition();
-        HidePopover();
-        _openSettingsMenu(pt);
-    }
-
     /// <summary>
-    /// 展开或原地切换至目标槽位：已开启状态下不 Hide/Show，直接替换内容并平滑移动锚点，确保零闪烁
+    /// 展开或原地切换至目标槽位：已开启状态下不经过 Hide/Show，直接替换三卡片内容并平移至新槽位正上方
     /// </summary>
     internal void ShowOrSwitchToSlot(BarSlotHitRegion targetSlot, TaskbarChildHost host, HardwareSnapshot? snapshot)
     {
@@ -322,6 +291,7 @@ public partial class DetailPopoverWindow : Window
         {
             _lastPosX = int.MinValue;
             _lastPosY = int.MinValue;
+            _lastPosH = int.MinValue;
             Show();
             _hasShownOnce = true;
         }
@@ -386,6 +356,18 @@ public partial class DetailPopoverWindow : Window
         PositionAboveSlot(host, _activeSlot, forceReposition: false);
     }
 
+    private void ApplyFixedShellGeometry(bool isSleepingCompact)
+    {
+        double shellH = isSleepingCompact ? SleepShellHeightDip : ActiveShellHeightDip;
+        double winH = isSleepingCompact ? SleepWindowHeightDip : ActiveWindowHeightDip;
+        _currentWindowHeightDip = winH;
+
+        if (Math.Abs(OuterShell.Height - shellH) > 0.1) OuterShell.Height = shellH;
+        if (Math.Abs(OuterShell.Width - ShellWidthDip) > 0.1) OuterShell.Width = ShellWidthDip;
+        if (Math.Abs(Width - WindowWidthDip) > 0.1) Width = WindowWidthDip;
+        if (Math.Abs(Height - winH) > 0.1) Height = winH;
+    }
+
     private void PositionAboveSlot(TaskbarChildHost host, BarSlotHitRegion slot, bool forceReposition)
     {
         if (_hwnd == IntPtr.Zero) return;
@@ -396,15 +378,11 @@ public partial class DetailPopoverWindow : Window
         if (barRect.Width <= 0 || barRect.Height <= 0) return;
 
         double scale = Math.Max(1.0, tb.Scale);
-        OuterShell.Measure(new Size(344.0, double.PositiveInfinity));
-        double desiredHeightDip = Math.Max(160.0, OuterShell.DesiredSize.Height + 20.0);
-
         int popW = (int)Math.Round(WindowWidthDip * scale);
-        int popH = (int)Math.Round(desiredHeightDip * scale);
+        int popH = (int)Math.Round(_currentWindowHeightDip * scale);
         int gapPx = (int)Math.Round(6 * scale);
         int edgeMarginPx = (int)Math.Round(6 * scale);
 
-        // 水平居中对齐到被点击的槽位视觉中心，屏幕边缘自动内收防越界
         int slotCenterScreenX = barRect.Left + slot.AnchorCenterPx;
         int targetX = slotCenterScreenX - popW / 2;
         int minX = tb.MonitorRectPx.Left + edgeMarginPx;
@@ -420,18 +398,14 @@ public partial class DetailPopoverWindow : Window
         int maxY = Math.Max(minY, tb.MonitorRectPx.Bottom - popH - edgeMarginPx);
         targetY = Math.Clamp(targetY, minY, maxY);
 
-        if (!forceReposition && Math.Abs(targetX - _lastPosX) <= 1 && Math.Abs(targetY - _lastPosY) <= 1)
+        if (!forceReposition && Math.Abs(targetX - _lastPosX) <= 1 && Math.Abs(targetY - _lastPosY) <= 1 && _lastPosH == popH)
         {
-            _ = NativeMethods.SetWindowPos(
-                _hwnd,
-                NativeMethods.HWND_TOPMOST,
-                targetX, targetY, popW, popH,
-                NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOMOVE);
             return;
         }
 
         _lastPosX = targetX;
         _lastPosY = targetY;
+        _lastPosH = popH;
 
         _ = NativeMethods.SetWindowPos(
             _hwnd,
@@ -472,23 +446,30 @@ public partial class DetailPopoverWindow : Window
         }
 
         HeaderTitleText.Foreground = _palette.TextMain;
-        ApplyButtonStyle(TaskMgrButton);
-        ApplyButtonStyle(SettingsButton);
     }
 
-    private void ApplyButtonStyle(Button btn)
-    {
-        btn.Background = _palette.ButtonBg;
-        btn.BorderBrush = _palette.ButtonBorder;
-        btn.Foreground = _palette.TextSub;
-    }
-
-    private void SetHeader(string badgeText, Brush badgeBg, string titleText)
+    private void SetHeader(string badgeText, Brush badgeBg, string titleText, string? rightStatusText = null, Brush? rightStatusBrush = null, FrameworkElement? rightExtraElement = null)
     {
         HeaderBadge.Background = badgeBg;
         HeaderBadgeText.Text = badgeText;
         HeaderBadgeText.Foreground = _palette.BadgeSolidFg;
         HeaderTitleText.Text = titleText;
+
+        HeaderRightHost.Children.Clear();
+        if (rightExtraElement is not null)
+        {
+            HeaderRightHost.Children.Add(rightExtraElement);
+        }
+        if (!string.IsNullOrEmpty(rightStatusText))
+        {
+            HeaderRightHost.Children.Add(CreateText(
+                rightStatusText,
+                10.5,
+                FontWeights.Medium,
+                rightStatusBrush ?? _palette.TextMuted,
+                vAlign: VerticalAlignment.Center,
+                margin: rightExtraElement is not null ? new Thickness(6, 0, 0, 0) : null));
+        }
     }
 
     private void RenderSection(HardwareSnapshot? snapshot, BarSlotHitRegion slot)
@@ -497,8 +478,11 @@ public partial class DetailPopoverWindow : Window
 
         if (snapshot is null)
         {
+            ApplyFixedShellGeometry(isSleepingCompact: false);
             SetHeader(slot.Label, _palette.CpuColor, "正在初始化传感器");
-            ContentHost.Children.Add(BuildNoticeCard("正在读取硬件传感器数据，请稍候..."));
+            ContentHost.Children.Add(CreateFixedCard(Card1HeightDip, bottomMargin: 8, CreateText("正在读取传感器...", 11, FontWeights.Normal, _palette.TextMuted, hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)));
+            ContentHost.Children.Add(CreateFixedCard(Card2HeightDip, bottomMargin: 8, new Grid()));
+            ContentHost.Children.Add(CreateFixedCard(Card3HeightDip, bottomMargin: 0, new Grid()));
             return;
         }
 
@@ -527,140 +511,87 @@ public partial class DetailPopoverWindow : Window
     }
 
     // =========================================================================
-    // 1. CPU 单区详情视图
+    // 1. CPU 单区（固定 444 DIP：主读数+60s趋势 / 每核柱阵+P-E频 / 固定 5 行排行）
     // =========================================================================
 
     private void RenderCpuSection(HardwareSnapshot snapshot)
     {
+        ApplyFixedShellGeometry(isSleepingCompact: false);
         var cpu = snapshot.Cpu;
         if (cpu is null)
         {
             SetHeader("CPU", _palette.CpuColor, "处理器");
-            ContentHost.Children.Add(BuildNoticeCard("暂未检测到 CPU 传感器数据"));
+            ContentHost.Children.Add(CreateFixedCard(Card1HeightDip, 8, CreateText("暂未检测到 CPU 传感器", 11, FontWeights.Normal, _palette.TextMuted, hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)));
+            ContentHost.Children.Add(CreateFixedCard(Card2HeightDip, 8, new Grid()));
+            ContentHost.Children.Add(BuildTopProcessCard("CPU 占用排行", string.Empty, null, _palette.CpuColor, "暂无进程数据"));
             return;
         }
 
-        SetHeader("CPU", _palette.CpuColor, CleanCpuModelName(cpu.FullName));
+        var detail = cpu.CpuDetail;
+        string uptimeText = detail?.UptimeSeconds is long up
+            ? $"运行 {HardwareFormatter.FormatUptime(up)}"
+            : (!snapshot.IsPawnIoInstalled ? "无 PawnIO" : string.Empty);
+        Brush rightBrush = (!snapshot.IsPawnIoInstalled && !(detail?.UptimeSeconds.HasValue ?? false))
+            ? _palette.WarnText
+            : _palette.TextMuted;
+        FrameworkElement? batteryPill = snapshot.Battery is not null ? BuildBatteryMiniPill(snapshot.Battery) : null;
 
-        // ① 顶部英雄卡：左侧 240° 温度/功耗环 + 右侧总占用与 P/E 核频率条
-        ContentHost.Children.Add(BuildCpuHeroCard(cpu));
+        SetHeader("CPU", _palette.CpuColor, CleanCpuModelName(cpu.FullName), uptimeText, rightBrush, batteryPill);
 
-        // ② 60 秒负载与温度趋势图
-        ContentHost.Children.Add(BuildCpuHistoryCard(snapshot, cpu));
+        // 卡片 1（116 DIP）：主占用大字 + 温度功耗 + 60 秒双曲线面积图
+        ContentHost.Children.Add(BuildCpuTrendCard(snapshot, cpu));
 
-        // ③ 每核心实时负载柱阵（用户态 + 内核态堆叠柱）
-        ContentHost.Children.Add(BuildPerCoreLoadCard(cpu.CpuDetail));
+        // 卡片 2（120 DIP）：每核实时负载柱阵 + P/E 核频率条
+        ContentHost.Children.Add(BuildCpuBreakdownCard(cpu));
 
-        // ④ CPU 占用 Top 5 进程排行
-        ContentHost.Children.Add(BuildTopProcessCard(
-            title: "CPU 占用排行",
-            rightHint: "按应用聚合",
-            entries: cpu.CpuDetail?.TopProcesses,
-            barBrush: _palette.CpuColor,
-            emptyHint: snapshot.DetailScope == DetailSectionKind.Cpu ? "当前系统处于低负载空载状态" : "正在采样进程占用..."));
-
-        // ⑤ 底部轻量状态行（进程数、线程数、开机时长，笔记本附带电池胶囊）
-        ContentHost.Children.Add(BuildCpuFooterStrip(cpu.CpuDetail, snapshot.Memory, snapshot.Battery));
-
-        if (!snapshot.IsPawnIoInstalled || (cpu.CpuDetail?.IsFallbackMode == true && !cpu.TemperatureC.HasValue))
-        {
-            ContentHost.Children.Add(BuildWarningBanner("未检测到 PawnIO 驱动，CPU 温度与功耗已降级，频率与核心负载保持实时采集。"));
-        }
+        // 卡片 3（138 DIP）：锁定 5 行槽位的 Top CPU 应用排行
+        int? procCount = detail?.ProcessCount ?? snapshot.Memory?.ProcessCount;
+        string procHint = procCount is > 0 ? $"{procCount} 进程" : "按应用聚合";
+        string emptyHint = snapshot.DetailScope == DetailSectionKind.Cpu && detail?.TopProcesses is not null
+            ? "当前低负载空载"
+            : "正在统计进程占用...";
+        ContentHost.Children.Add(BuildTopProcessCard("CPU 占用排行", procHint, detail?.TopProcesses, _palette.CpuColor, emptyHint));
     }
 
-    private Border BuildCpuHeroCard(DeviceMetrics cpu)
+    private Border BuildCpuTrendCard(HardwareSnapshot snapshot, DeviceMetrics cpu)
     {
-        var card = CreateCard(bottomMargin: 8);
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var stack = new StackPanel();
 
-        double arcProgress = cpu.TemperatureC.HasValue
-            ? Math.Clamp((cpu.TemperatureC.Value - 20.0) / 80.0, 0.05, 1.0)
-            : Math.Clamp((cpu.LoadPercent ?? 0) / 100.0, 0.04, 1.0);
-        Brush arcBrush = ResolveTempAccent(cpu.TemperatureC, _palette.CpuColor);
+        // 顶行（固定 30 DIP）：左大字总占用 + 右温度与功耗
+        var leftBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        leftBlock.Children.Add(CreateText(HardwareFormatter.FormatLoad(cpu.LoadPercent), 20, FontWeights.Bold, _palette.TextMain, vAlign: VerticalAlignment.Bottom));
+        leftBlock.Children.Add(BuildDotLegend(_palette.CpuColor, "总占用", rightMargin: 0, leftMargin: 7, bottomMargin: 3));
 
-        var ring = BuildArcGauge(
-            size: 86,
-            progress: arcProgress,
-            arcBrush: arcBrush,
-            primaryText: cpu.TemperatureC.HasValue
-                ? HardwareFormatter.FormatTemperature(cpu.TemperatureC)
-                : HardwareFormatter.FormatLoad(cpu.LoadPercent),
-            primaryBrush: ResolveTempTextBrush(cpu.TemperatureC),
-            secondaryText: cpu.PowerW.HasValue
-                ? HardwareFormatter.FormatPower(cpu.PowerW)
-                : HardwareFormatter.FormatClock(cpu.ClockMHz));
-        Grid.SetColumn(ring, 0);
-
-        var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(right, 2);
-
-        // 总占用率行
-        right.Children.Add(CreateSplitRow(
-            CreateText("CPU 总占用", 10.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Bottom),
-            CreateText(HardwareFormatter.FormatLoad(cpu.LoadPercent), 18, FontWeights.Bold, _palette.TextMain, hAlign: HorizontalAlignment.Right),
-            bottomMargin: 7));
-
-        var detail = cpu.CpuDetail;
-        if (detail is { PCoreAvgMHz: not null } || detail is { ECoreAvgMHz: not null })
+        var rightBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        if (cpu.TemperatureC.HasValue)
         {
-            if (detail.PCoreAvgMHz.HasValue)
-            {
-                right.Children.Add(BuildMiniMeterRow("P核", detail.PCoreAvgMHz.Value / 6200.0,
-                    HardwareFormatter.FormatClock(detail.PCoreAvgMHz), _palette.CpuColor, bottomMargin: 4));
-            }
-            if (detail.ECoreAvgMHz.HasValue)
-            {
-                right.Children.Add(BuildMiniMeterRow("E核", detail.ECoreAvgMHz.Value / 4800.0,
-                    HardwareFormatter.FormatClock(detail.ECoreAvgMHz), _palette.IntelColor, bottomMargin: 4));
-            }
+            rightBlock.Children.Add(BuildDotLegend(_palette.PowerColor, "温度", rightMargin: 4, bottomMargin: 3));
+            rightBlock.Children.Add(CreateText(HardwareFormatter.FormatTemperature(cpu.TemperatureC), 14, FontWeights.Bold, ResolveTempTextBrush(cpu.TemperatureC), vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 8, 1)));
+        }
+        else if (!snapshot.IsPawnIoInstalled)
+        {
+            rightBlock.Children.Add(CreateText("缺 PawnIO 降级", 10, FontWeights.SemiBold, _palette.WarnText, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 6, 3)));
+        }
+        if (cpu.PowerW.HasValue)
+        {
+            rightBlock.Children.Add(CreateText(HardwareFormatter.FormatPower(cpu.PowerW), 13, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 0, 1)));
         }
         else
         {
-            right.Children.Add(BuildMiniMeterRow("主频", (cpu.ClockMHz ?? 0) / 6000.0,
-                HardwareFormatter.FormatClock(cpu.ClockMHz), _palette.CpuColor, bottomMargin: 4));
+            rightBlock.Children.Add(CreateText(HardwareFormatter.FormatClock(cpu.ClockMHz), 13, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 0, 1)));
         }
 
-        // 附加细分读数行（核心功耗 / 核心最高温）
-        var metaItems = new List<string>(2);
-        if (detail?.CorePowerW is float cpw) metaItems.Add($"核心 {HardwareFormatter.FormatPower(cpw)}");
-        if (detail?.CoreMaxTempC is float cmt) metaItems.Add($"峰值 {HardwareFormatter.FormatTemperature(cmt)}");
-        if (metaItems.Count > 0)
-        {
-            right.Children.Add(CreateText(string.Join("  ", metaItems), 10, FontWeights.Medium, _palette.TextMuted, margin: new Thickness(0, 2, 0, 0)));
-        }
-
-        grid.Children.Add(ring);
-        grid.Children.Add(right);
-        card.Child = grid;
-        return card;
-    }
-
-    private Border BuildCpuHistoryCard(HardwareSnapshot snapshot, DeviceMetrics cpu)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-        var legend = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        legend.Children.Add(CreateText("60秒 趋势", 11, FontWeights.SemiBold, _palette.TextMain, margin: new Thickness(0, 0, 8, 0)));
-        legend.Children.Add(BuildLegendChip(_palette.CpuColor, $"占用 {HardwareFormatter.FormatLoad(cpu.LoadPercent)}"));
-        if (cpu.TemperatureC.HasValue)
-        {
-            legend.Children.Add(BuildLegendChip(_palette.PowerColor, $"温度 {HardwareFormatter.FormatTemperature(cpu.TemperatureC)}"));
-        }
-        header.Children.Add(legend);
-        stack.Children.Add(header);
+        var topRow = CreateSplitRow(leftBlock, rightBlock, bottomMargin: 6);
+        topRow.Height = 30;
+        stack.Children.Add(topRow);
 
         var loadSeries = snapshot.History.Select(h => h.CpuLoadPercent).ToList();
         var tempSeries = snapshot.History.Select(h => h.CpuTempC).ToList();
         bool hasTemp = tempSeries.Any(v => v.HasValue);
 
-        var chart = BuildDualSparkline(
+        stack.Children.Add(BuildDualSparkline(
             width: ChartInnerWidthDip,
-            height: 50,
+            height: 60,
             primaryValues: loadSeries,
             primaryMin: 0,
             primaryMax: 100,
@@ -669,60 +600,607 @@ public partial class DetailPopoverWindow : Window
             secondaryValues: hasTemp ? tempSeries : null,
             secondaryMin: 25,
             secondaryMax: 100,
-            secondaryBrush: _palette.PowerColor);
+            secondaryBrush: _palette.PowerColor));
 
-        stack.Children.Add(chart);
-        card.Child = stack;
-        return card;
+        return CreateFixedCard(Card1HeightDip, bottomMargin: 8, stack);
     }
 
-    private Border BuildPerCoreLoadCard(CpuDetailInfo? detail)
+    private Border BuildCpuBreakdownCard(DeviceMetrics cpu)
     {
-        var card = CreateCard(bottomMargin: 8);
         var stack = new StackPanel();
-
+        var detail = cpu.CpuDetail;
         var loads = detail?.PerCoreLoads;
         int coreCount = loads is { Count: > 0 } ? loads.Count : (detail?.LogicalCoreCount ?? Environment.ProcessorCount);
 
+        // 顶行（16 DIP + 5px 间距 = 21 DIP）
         var legend = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         legend.Children.Add(BuildDotLegend(_palette.CpuColor, "用户", rightMargin: 7));
         legend.Children.Add(BuildDotLegend(_palette.KernelColor, "内核", rightMargin: 0));
-        stack.Children.Add(CreateSplitRow(
+        var header = CreateSplitRow(
             CreateText($"每核负载（{coreCount} 线程）", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
             legend,
-            bottomMargin: 6));
+            bottomMargin: 5);
+        header.Height = 16;
+        stack.Children.Add(header);
 
+        // 中段每核柱阵（固定 44 DIP + 7px 间距 = 51 DIP）
+        FrameworkElement coreVisual;
         if (loads is null || loads.Count == 0)
         {
-            var placeholder = new Border
+            coreVisual = new Border
             {
-                Height = 36,
+                Height = 44,
                 CornerRadius = new CornerRadius(5),
                 Background = _palette.PillBg,
-                Child = CreateText("正在采样各核心负载...", 10.5, FontWeights.Medium, _palette.TextMuted,
+                Child = CreateText("正在初始化每核基线...", 10, FontWeights.Medium, _palette.TextMuted,
                     hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)
             };
-            stack.Children.Add(placeholder);
-            card.Child = stack;
-            return card;
         }
-
-        // 超过 32 线程自动拆成两排，保证每根核心柱清晰可辨；32 线程以内单排全宽自适应
-        if (loads.Count > 32)
+        else if (loads.Count > 32)
         {
+            var twoRows = new StackPanel { Height = 44 };
             int split = (loads.Count + 1) / 2;
-            stack.Children.Add(BuildCoreBarStrip(loads.Take(split).ToList(), ChartInnerWidthDip, 24));
-            var secondRow = BuildCoreBarStrip(loads.Skip(split).ToList(), ChartInnerWidthDip, 24);
-            secondRow.Margin = new Thickness(0, 4, 0, 0);
-            stack.Children.Add(secondRow);
+            twoRows.Children.Add(BuildCoreBarStrip(loads.Take(split).ToList(), ChartInnerWidthDip, 20));
+            var r2 = BuildCoreBarStrip(loads.Skip(split).ToList(), ChartInnerWidthDip, 20);
+            r2.Margin = new Thickness(0, 4, 0, 0);
+            twoRows.Children.Add(r2);
+            coreVisual = twoRows;
         }
         else
         {
-            stack.Children.Add(BuildCoreBarStrip(loads, ChartInnerWidthDip, 38));
+            coreVisual = BuildCoreBarStrip(loads, ChartInnerWidthDip, 44);
+        }
+        coreVisual.Margin = new Thickness(0, 0, 0, 7);
+        stack.Children.Add(coreVisual);
+
+        // 底段两格紧凑频率/功耗小卡（固定 30 DIP）
+        var bottomGrid = new Grid { Height = 30 };
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        bottomGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        if (detail is { PCoreAvgMHz: not null } || detail is { ECoreAvgMHz: not null })
+        {
+            var pTile = BuildCompactMeterTile(
+                "P核",
+                (detail.PCoreAvgMHz ?? 0) / 6200.0,
+                HardwareFormatter.FormatClock(detail.PCoreAvgMHz),
+                _palette.CpuColor);
+            Grid.SetColumn(pTile, 0);
+
+            var eTile = BuildCompactMeterTile(
+                "E核",
+                (detail.ECoreAvgMHz ?? 0) / 4800.0,
+                HardwareFormatter.FormatClock(detail.ECoreAvgMHz),
+                _palette.IntelColor);
+            Grid.SetColumn(eTile, 2);
+
+            bottomGrid.Children.Add(pTile);
+            bottomGrid.Children.Add(eTile);
+        }
+        else
+        {
+            var clkTile = BuildCompactMeterTile("当前主频", (cpu.ClockMHz ?? 0) / 6000.0, HardwareFormatter.FormatClock(cpu.ClockMHz), _palette.CpuColor);
+            Grid.SetColumn(clkTile, 0);
+
+            string subVal = detail?.CorePowerW is float cpw
+                ? HardwareFormatter.FormatPower(cpw)
+                : (detail?.ThreadCount is int tc ? $"{tc} 线程" : "--");
+            var subTile = BuildCompactStatTile(detail?.CorePowerW.HasValue == true ? "核心功耗" : "系统线程", subVal, null);
+            Grid.SetColumn(subTile, 2);
+
+            bottomGrid.Children.Add(clkTile);
+            bottomGrid.Children.Add(subTile);
         }
 
-        card.Child = stack;
-        return card;
+        stack.Children.Add(bottomGrid);
+        return CreateFixedCard(Card2HeightDip, bottomMargin: 8, stack);
+    }
+
+    // =========================================================================
+    // 2. GPU 单区（活跃卡严格固定 444 DIP；D3 休眠卡精简定高 148 DIP 且零唤醒）
+    // =========================================================================
+
+    private void RenderGpuSection(HardwareSnapshot snapshot, BarSlotHitRegion slot)
+    {
+        var gpu = snapshot.Gpus.FirstOrDefault(g =>
+                      !string.IsNullOrEmpty(slot.DeviceId) &&
+                      string.Equals(g.Id, slot.DeviceId, StringComparison.OrdinalIgnoreCase))
+                  ?? (snapshot.Gpus.Count > 0 ? snapshot.Gpus[0] : null);
+
+        if (gpu is null)
+        {
+            ApplyFixedShellGeometry(isSleepingCompact: true);
+            SetHeader(slot.Label, _palette.GpuColor, "图形处理器");
+            ContentHost.Children.Add(CreateFixedCard(94, 0, CreateText("暂未检测到对应物理显卡", 11, FontWeights.Normal, _palette.TextMuted, hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)));
+            return;
+        }
+
+        var accentKind = HardwareFormatter.GetAccentKind(gpu);
+        Brush gpuBrush = accentKind == DeviceAccentKind.IntelGpu ? _palette.IntelColor : _palette.GpuColor;
+        Color gpuAreaColor = accentKind == DeviceAccentKind.IntelGpu ? _palette.IntelAreaColor : _palette.GpuAreaColor;
+
+        if (gpu.IsSleeping)
+        {
+            ApplyFixedShellGeometry(isSleepingCompact: true);
+            SetHeader(gpu.ShortName, _palette.TextMuted, CleanGpuModelName(gpu.FullName), "0W", _palette.TextSub);
+            ContentHost.Children.Add(BuildSleepingGpuCard(gpu));
+            return;
+        }
+
+        ApplyFixedShellGeometry(isSleepingCompact: false);
+        SetHeader(gpu.ShortName, gpuBrush, CleanGpuModelName(gpu.FullName), gpu.SourceNote ?? "活跃");
+
+        // 卡片 1（116 DIP）：主负载大字 + 温度功耗 + 60 秒专属 GPU 双曲线面积图
+        ContentHost.Children.Add(BuildGpuTrendCard(snapshot, gpu, gpuBrush, gpuAreaColor));
+
+        // 卡片 2（120 DIP）：显存占用条 + 2x2 关键指标格
+        ContentHost.Children.Add(BuildGpuBreakdownCard(gpu, gpuBrush));
+
+        // 卡片 3（138 DIP）：锁定 5 行槽位的 Top 显存应用排行
+        bool isNvidia = gpu.SourceNote?.Contains("NVML", StringComparison.OrdinalIgnoreCase) == true;
+        string emptyHint = !isNvidia
+            ? "当前核显暂不支持进程级显存统计"
+            : (snapshot.DetailScope == DetailSectionKind.Gpu ? "当前无活动图形或计算进程" : "正在统计显存进程...");
+        ContentHost.Children.Add(BuildTopProcessCard("显存占用排行", "按应用聚合", gpu.GpuDetail?.TopProcesses, gpuBrush, emptyHint));
+    }
+
+    private Border BuildSleepingGpuCard(DeviceMetrics gpu)
+    {
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+
+        var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 7) };
+        statusRow.Children.Add(new Ellipse
+        {
+            Width = 7,
+            Height = 7,
+            Fill = _palette.TextMuted,
+            Margin = new Thickness(0, 0, 6, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        statusRow.Children.Add(CreateText("D3 深度休眠", 12.5, FontWeights.Bold, _palette.TextMain));
+        stack.Children.Add(statusRow);
+
+        stack.Children.Add(new TextBlock
+        {
+            Text = "当前无图形负载，已跳过底层硬件轮询以保持零耗电休眠，应用唤醒后自动恢复监测。",
+            FontFamily = UiFont,
+            FontSize = 10.5,
+            Foreground = _palette.TextSub,
+            TextWrapping = TextWrapping.Wrap,
+            LineHeight = 16,
+            Margin = new Thickness(0, 0, 0, 6)
+        });
+
+        stack.Children.Add(CreateText($"状态源：{gpu.SourceNote ?? "设备电源管理 D3"}", 9.5, FontWeights.Medium, _palette.TextMuted, trim: true));
+        return CreateFixedCard(94, bottomMargin: 0, stack);
+    }
+
+    private Border BuildGpuTrendCard(HardwareSnapshot snapshot, DeviceMetrics gpu, Brush gpuBrush, Color gpuAreaColor)
+    {
+        var stack = new StackPanel();
+
+        var leftBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        leftBlock.Children.Add(CreateText(HardwareFormatter.FormatLoad(gpu.LoadPercent), 20, FontWeights.Bold, _palette.TextMain, vAlign: VerticalAlignment.Bottom));
+        leftBlock.Children.Add(BuildDotLegend(gpuBrush, "负载", rightMargin: 0, leftMargin: 7, bottomMargin: 3));
+
+        var rightBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        if (gpu.TemperatureC.HasValue)
+        {
+            rightBlock.Children.Add(BuildDotLegend(_palette.PowerColor, "温度", rightMargin: 4, bottomMargin: 3));
+            rightBlock.Children.Add(CreateText(HardwareFormatter.FormatTemperature(gpu.TemperatureC), 14, FontWeights.Bold, ResolveTempTextBrush(gpu.TemperatureC), vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 8, 1)));
+        }
+        rightBlock.Children.Add(CreateText(
+            gpu.PowerW.HasValue ? HardwareFormatter.FormatPower(gpu.PowerW) : HardwareFormatter.FormatClock(gpu.ClockMHz),
+            13, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 0, 1)));
+
+        var topRow = CreateSplitRow(leftBlock, rightBlock, bottomMargin: 6);
+        topRow.Height = 30;
+        stack.Children.Add(topRow);
+
+        List<float?> loadSeries;
+        List<float?> tempSeries;
+        if (snapshot.SelectedGpuHistory is { Count: > 0 } gpuHist)
+        {
+            loadSeries = gpuHist.Select(h => h.LoadPercent).ToList();
+            tempSeries = gpuHist.Select(h => h.TempC).ToList();
+        }
+        else
+        {
+            loadSeries = snapshot.History.Select(h => h.PrimaryGpuLoadPercent).ToList();
+            tempSeries = snapshot.History.Select(h => h.PrimaryGpuTempC).ToList();
+        }
+
+        bool hasTemp = tempSeries.Any(v => v.HasValue);
+        stack.Children.Add(BuildDualSparkline(
+            width: ChartInnerWidthDip,
+            height: 60,
+            primaryValues: loadSeries,
+            primaryMin: 0,
+            primaryMax: 100,
+            primaryBrush: gpuBrush,
+            primaryAreaColor: gpuAreaColor,
+            secondaryValues: hasTemp ? tempSeries : null,
+            secondaryMin: 25,
+            secondaryMax: 95,
+            secondaryBrush: _palette.PowerColor));
+
+        return CreateFixedCard(Card1HeightDip, bottomMargin: 8, stack);
+    }
+
+    private Border BuildGpuBreakdownCard(DeviceMetrics gpu, Brush gpuBrush)
+    {
+        var stack = new StackPanel();
+        var d = gpu.GpuDetail;
+
+        // 顶段显存进度条（固定 28 DIP + 6px 间距 = 34 DIP）
+        var vramBlock = new StackPanel { Height = 28, Margin = new Thickness(0, 0, 0, 6) };
+        double vramRatio = 0;
+        string vramLabel = "显存占用";
+        string vramVal = "--";
+        if (d?.VramUsedBytes is long vu && d.VramTotalBytes is > 0)
+        {
+            vramRatio = Math.Clamp((double)vu / d.VramTotalBytes.Value, 0, 1);
+            vramVal = $"{HardwareFormatter.FormatGigabytesCompactValue(vu)} / {HardwareFormatter.FormatGigabytesCompactValue(d.VramTotalBytes.Value)} GB ({vramRatio * 100:0}%)";
+        }
+        else if (d?.VramUsedBytes is long sharedUsed)
+        {
+            vramLabel = "共享显存已用";
+            vramVal = HardwareFormatter.FormatBytesReadable(sharedUsed);
+            vramRatio = 0.25;
+        }
+        var vramRow = CreateSplitRow(
+            CreateText(vramLabel, 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
+            CreateText(vramVal, 10.5, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Center),
+            bottomMargin: 5);
+        vramRow.Height = 15;
+        vramBlock.Children.Add(vramRow);
+        vramBlock.Children.Add(BuildFullProgressBar(vramRatio, gpuBrush, height: 8));
+        stack.Children.Add(vramBlock);
+
+        // 底段 2x2 精炼小格（固定 68 DIP）
+        string powerText = d?.PowerLimitW is float pl && pl > 0 && gpu.PowerW.HasValue
+            ? $"{HardwareFormatter.FormatPowerValue(gpu.PowerW)} / {pl:0}W"
+            : HardwareFormatter.FormatPower(gpu.PowerW);
+        string coreClkText = HardwareFormatter.FormatClock(gpu.ClockMHz);
+        string memClkText = d?.MemoryClockMHz is float mc
+            ? $"{mc:0} MHz"
+            : (d?.D3d3dPercent is float d3d ? $"3D {d3d:0}%" : "--");
+
+        string fourthLabel;
+        string fourthValue;
+        if (d?.FanSpeedPercent is int fan)
+        {
+            fourthLabel = "风扇 / 编解码";
+            string encDec = d.VideoEncodePercent.HasValue || d.VideoDecodePercent.HasValue
+                ? $"  {d.VideoEncodePercent ?? 0:0}%/{d.VideoDecodePercent ?? 0:0}%"
+                : string.Empty;
+            fourthValue = $"{fan}%{encDec}";
+        }
+        else if (d?.VideoDecodePercent is float dec)
+        {
+            fourthLabel = "视频解码";
+            fourthValue = $"{dec:0}%";
+        }
+        else
+        {
+            fourthLabel = "视频编码 / 解码";
+            fourthValue = "--";
+        }
+
+        stack.Children.Add(BuildStatGrid2x2(
+            ("当前功耗 / 上限", powerText, _palette.PowerColor, null),
+            ("核心频率", coreClkText, gpuBrush, null),
+            (d?.MemoryClockMHz.HasValue == true ? "显存频率" : "3D 引擎", memClkText, null, null),
+            (fourthLabel, fourthValue, null, null)));
+
+        return CreateFixedCard(Card2HeightDip, bottomMargin: 8, stack);
+    }
+
+    // =========================================================================
+    // 3. RAM 内存单区（固定 444 DIP：主读数+60s趋势 / 堆叠条+4格 / 固定 5 行排行）
+    // =========================================================================
+
+    private void RenderMemorySection(HardwareSnapshot snapshot)
+    {
+        ApplyFixedShellGeometry(isSleepingCompact: false);
+        var mem = snapshot.Memory;
+        string totalLabel = mem is not null ? $"{HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalTotalBytes)} GB" : string.Empty;
+        SetHeader("RAM", _palette.RamColor, "物理与提交内存", totalLabel);
+
+        if (mem is null)
+        {
+            ContentHost.Children.Add(CreateFixedCard(Card1HeightDip, 8, CreateText("暂未检测到内存传感器", 11, FontWeights.Normal, _palette.TextMuted, hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)));
+            ContentHost.Children.Add(CreateFixedCard(Card2HeightDip, 8, new Grid()));
+            ContentHost.Children.Add(BuildTopProcessCard("专用内存排行", string.Empty, null, _palette.RamColor, "暂无进程数据"));
+            return;
+        }
+
+        // 卡片 1（116 DIP）：主百分比 + 已用/总量 + 60 秒物理内存面积曲线
+        ContentHost.Children.Add(BuildMemoryTrendCard(snapshot, mem));
+
+        // 卡片 2（120 DIP）：三段堆叠内存条 + 2x2 精炼统计格
+        ContentHost.Children.Add(BuildMemoryBreakdownCard(mem));
+
+        // 卡片 3（138 DIP）：锁定 5 行槽位的 Top 专用内存应用排行
+        ContentHost.Children.Add(BuildTopProcessCard(
+            "专用内存排行",
+            $"{mem.ProcessCount} 进程",
+            mem.TopProcesses,
+            _palette.RamColor,
+            "暂无活跃进程数据"));
+    }
+
+    private Border BuildMemoryTrendCard(HardwareSnapshot snapshot, MemoryMetrics mem)
+    {
+        var stack = new StackPanel();
+
+        Brush pctBrush = mem.PhysicalUsedPercent >= 90 ? _palette.DangerText
+            : mem.PhysicalUsedPercent >= 80 ? _palette.WarnText
+            : _palette.TextMain;
+
+        var leftBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        leftBlock.Children.Add(CreateText($"{mem.PhysicalUsedPercent:0}%", 20, FontWeights.Bold, pctBrush, vAlign: VerticalAlignment.Bottom));
+        leftBlock.Children.Add(BuildDotLegend(_palette.RamColor, "物理占用", rightMargin: 0, leftMargin: 7, bottomMargin: 3));
+
+        string ratio = $"{HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes)} / {HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalTotalBytes)} GB";
+        var rightBlock = CreateText(ratio, 13.5, FontWeights.Bold, _palette.TextSub, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 0, 1));
+
+        var topRow = CreateSplitRow(leftBlock, rightBlock, bottomMargin: 6);
+        topRow.Height = 30;
+        stack.Children.Add(topRow);
+
+        var memSeries = snapshot.History.Select(h => h.MemoryUsedPercent).ToList();
+        stack.Children.Add(BuildDualSparkline(
+            width: ChartInnerWidthDip,
+            height: 60,
+            primaryValues: memSeries,
+            primaryMin: 0,
+            primaryMax: 100,
+            primaryBrush: _palette.RamColor,
+            primaryAreaColor: _palette.RamAreaColor,
+            secondaryValues: null,
+            secondaryMin: 0,
+            secondaryMax: 100,
+            secondaryBrush: _palette.RamCacheColor));
+
+        return CreateFixedCard(Card1HeightDip, bottomMargin: 8, stack);
+    }
+
+    private Border BuildMemoryBreakdownCard(MemoryMetrics mem)
+    {
+        var stack = new StackPanel();
+
+        // 顶段三段堆叠内存条（固定 28 DIP + 6px 间距 = 34 DIP）
+        var barSection = new StackPanel { Height = 28, Margin = new Thickness(0, 0, 0, 6) };
+        var barHead = CreateSplitRow(
+            CreateText("物理内存构成", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
+            CreateText($"可用 {HardwareFormatter.FormatBytesReadable(mem.PhysicalAvailableBytes)}", 10.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center),
+            bottomMargin: 5);
+        barHead.Height = 15;
+        barSection.Children.Add(barHead);
+
+        long total = Math.Max(1, mem.PhysicalTotalBytes);
+        double usedRatio = Math.Clamp((double)mem.PhysicalUsedBytes / total, 0, 1);
+        double cacheRatio = Math.Clamp((double)mem.SystemCacheBytes / total, 0, Math.Max(0, 1 - usedRatio));
+        double freeRatio = Math.Max(0, 1 - usedRatio - cacheRatio);
+
+        var barGrid = new Grid { Height = 8 };
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, usedRatio), GridUnitType.Star) });
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, cacheRatio), GridUnitType.Star) });
+        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, freeRatio), GridUnitType.Star) });
+
+        var usedSeg = new Border { Background = _palette.RamColor, Margin = new Thickness(0, 0, cacheRatio > 0.01 ? 1.5 : 0, 0) };
+        Grid.SetColumn(usedSeg, 0);
+        var cacheSeg = new Border { Background = _palette.RamCacheColor };
+        Grid.SetColumn(cacheSeg, 1);
+        barGrid.Children.Add(usedSeg);
+        barGrid.Children.Add(cacheSeg);
+
+        barSection.Children.Add(new Border
+        {
+            Height = 8,
+            CornerRadius = new CornerRadius(4),
+            Background = _palette.TrackBg,
+            ClipToBounds = true,
+            Child = barGrid
+        });
+        stack.Children.Add(barSection);
+
+        Brush commitBrush = mem.CommitPercent >= 92 ? _palette.DangerText
+            : mem.CommitPercent >= 80 ? _palette.WarnText
+            : _palette.TextMain;
+        string commitVal = $"{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes)}/{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitLimitBytes)}G ({mem.CommitPercent:0}%)";
+        string poolVal = $"{HardwareFormatter.FormatBytesReadable(mem.KernelPagedBytes)} / {HardwareFormatter.FormatBytesReadable(mem.KernelNonPagedBytes)}";
+
+        stack.Children.Add(BuildStatGrid2x2(
+            ("物理实占", HardwareFormatter.FormatBytesReadable(mem.PhysicalUsedBytes), _palette.RamColor, null),
+            ("系统缓存", HardwareFormatter.FormatBytesReadable(mem.SystemCacheBytes), _palette.RamCacheColor, null),
+            ("已提交页", commitVal, null, commitBrush),
+            ("内核分页 / 非分页", poolVal, null, null)));
+
+        return CreateFixedCard(Card2HeightDip, bottomMargin: 8, stack);
+    }
+
+    // =========================================================================
+    // 4. NET 网络单区（固定 444 DIP：实时上下行+镜像波形 / 网卡+累计 / 固定 5 行 TCP）
+    // =========================================================================
+
+    private void RenderNetworkSection(HardwareSnapshot snapshot)
+    {
+        ApplyFixedShellGeometry(isSleepingCompact: false);
+        var net = snapshot.Network;
+        string adapterTitle = net?.PrimaryAdapter?.Name ?? net?.ActiveAdapterSummary ?? "网络监控";
+        string linkSpeedText = net?.PrimaryAdapter is { } adp ? HardwareFormatter.FormatLinkSpeed(adp.LinkSpeedBitsPerSec) : string.Empty;
+        SetHeader("NET", _palette.NetDownColor, adapterTitle, linkSpeedText, _palette.NetDownColor);
+
+        if (net is null)
+        {
+            ContentHost.Children.Add(CreateFixedCard(Card1HeightDip, 8, CreateText("暂未检测到活动网络接口", 11, FontWeights.Normal, _palette.TextMuted, hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center)));
+            ContentHost.Children.Add(CreateFixedCard(Card2HeightDip, 8, new Grid()));
+            ContentHost.Children.Add(BuildTopProcessCard("活跃 TCP 连接排行", "ESTABLISHED", null, _palette.NetDownColor, "当前无活跃连接"));
+            return;
+        }
+
+        // 卡片 1（116 DIP）：实时下载/上传大字 + 60 秒 30 柱上下镜像双向波形
+        var (card1, peakBytesPerSec) = BuildNetworkTrendCard(snapshot, net);
+        ContentHost.Children.Add(card1);
+
+        // 卡片 2（120 DIP）：活动物理网卡 + IPv4/网关/累计上下行 2x2 格
+        ContentHost.Children.Add(BuildNetworkBreakdownCard(net, peakBytesPerSec));
+
+        // 卡片 3（138 DIP）：锁定 5 行槽位的活跃 TCP 连接 Top 5 应用排行
+        ContentHost.Children.Add(BuildTopProcessCard(
+            "活跃 TCP 连接排行",
+            "ESTABLISHED",
+            net.TopTcpProcesses,
+            _palette.NetDownColor,
+            "当前无活跃 TCP 连接"));
+    }
+
+    private (Border Card, double PeakBytesPerSec) BuildNetworkTrendCard(HardwareSnapshot snapshot, NetworkMetrics net)
+    {
+        var stack = new StackPanel();
+
+        var downBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        downBlock.Children.Add(CreateText($"↓ {HardwareFormatter.FormatNetworkSpeed(net.DownloadBytesPerSec)}", 17.5, FontWeights.Bold, _palette.NetDownColor, vAlign: VerticalAlignment.Bottom));
+        downBlock.Children.Add(CreateText("下载", 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Bottom, margin: new Thickness(5, 0, 0, 3)));
+
+        var upBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
+        upBlock.Children.Add(CreateText("上传", 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Bottom, margin: new Thickness(0, 0, 5, 3)));
+        upBlock.Children.Add(CreateText($"↑ {HardwareFormatter.FormatNetworkSpeed(net.UploadBytesPerSec)}", 17.5, FontWeights.Bold, _palette.NetUpColor, vAlign: VerticalAlignment.Bottom));
+
+        var topRow = CreateSplitRow(downBlock, upBlock, bottomMargin: 6);
+        topRow.Height = 30;
+        stack.Children.Add(topRow);
+
+        var (histogram, peakBytesPerSec) = BuildBidirectionalNetworkChart(snapshot.History, ChartInnerWidthDip, 60, barCount: 30);
+        stack.Children.Add(histogram);
+
+        return (CreateFixedCard(Card1HeightDip, bottomMargin: 8, stack), peakBytesPerSec);
+    }
+
+    private Border BuildNetworkBreakdownCard(NetworkMetrics net, double peakBytesPerSec)
+    {
+        var stack = new StackPanel();
+        var adp = net.PrimaryAdapter;
+
+        // 顶段网卡摘要（固定 28 DIP + 6px 间距 = 34 DIP）
+        var adpBlock = new StackPanel { Height = 28, Margin = new Thickness(0, 0, 0, 6) };
+        var leftGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        leftGroup.Children.Add(new Border
+        {
+            Background = _palette.PillBg,
+            CornerRadius = new CornerRadius(3.5),
+            Padding = new Thickness(5, 1, 5, 1),
+            Margin = new Thickness(0, 0, 6, 0),
+            Child = CreateText(adp?.InterfaceTypeLabel ?? "网络", 9.5, FontWeights.SemiBold, _palette.TextSub)
+        });
+        leftGroup.Children.Add(CreateText(adp?.Name ?? net.ActiveAdapterSummary, 11, FontWeights.SemiBold, _palette.TextMain, trim: true));
+
+        var headRow = CreateSplitRow(
+            leftGroup,
+            CreateText($"60s 峰值 {HardwareFormatter.FormatNetworkSpeed(peakBytesPerSec)}", 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center),
+            bottomMargin: 2);
+        headRow.Height = 15;
+        adpBlock.Children.Add(headRow);
+
+        string desc = adp is not null
+            ? (net.IsFallbackVirtual ? $"{adp.Description}（回退接口）" : adp.Description)
+            : net.ActiveAdapterSummary;
+        adpBlock.Children.Add(CreateText(desc, 9.5, FontWeights.Normal, _palette.TextMuted, trim: true));
+        stack.Children.Add(adpBlock);
+
+        // 底段 2x2 精炼小格（固定 68 DIP）：IPv4、网关、累计下载、累计上传
+        stack.Children.Add(BuildStatGrid2x2(
+            ("IPv4 地址", adp?.IPv4Address ?? "--", null, null),
+            ("默认网关", adp?.GatewayAddress ?? "--", null, null),
+            ("本次累计下载", HardwareFormatter.FormatSessionTraffic(net.SessionDownloadBytes), _palette.NetDownColor, null),
+            ("本次累计上传", HardwareFormatter.FormatSessionTraffic(net.SessionUploadBytes), _palette.NetUpColor, null)));
+
+        return CreateFixedCard(Card2HeightDip, bottomMargin: 8, stack);
+    }
+
+    // =========================================================================
+    // 5. 统一通用图形组件（固定 5 行排行卡、2x2 统计格、双曲线面积图、镜像网速柱图）
+    // =========================================================================
+
+    private Border BuildTopProcessCard(
+        string title,
+        string rightHint,
+        IReadOnlyList<ProcessUsageEntry>? entries,
+        Brush barBrush,
+        string emptyHint)
+    {
+        var stack = new StackPanel();
+
+        var header = CreateSplitRow(
+            CreateText(title, 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
+            !string.IsNullOrEmpty(rightHint)
+                ? CreateText(rightHint, 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center)
+                : null,
+            bottomMargin: 4);
+        header.Height = 16;
+        stack.Children.Add(header);
+
+        // 严格锁死 100 DIP（5 行 x 20 DIP），无论当前条目是 0 条、2 条还是 5 条，卡片高度永不变动
+        if (entries is null || entries.Count == 0)
+        {
+            var emptyHost = new Grid { Height = 100 };
+            emptyHost.Children.Add(CreateText(emptyHint, 10.5, FontWeights.Normal, _palette.TextMuted,
+                hAlign: HorizontalAlignment.Center, vAlign: VerticalAlignment.Center));
+            stack.Children.Add(emptyHost);
+            return CreateFixedCard(Card3HeightDip, bottomMargin: 0, stack);
+        }
+
+        var listHost = new StackPanel { Height = 100 };
+        double peakMetric = Math.Max(0.001, entries[0].MetricValue);
+        int count = Math.Min(5, entries.Count);
+
+        for (int i = 0; i < count; i++)
+        {
+            var item = entries[i];
+            var row = new Grid { Height = 20 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+
+            var nameRow = new DockPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            if (item.InstanceCount > 1)
+            {
+                var countBadge = new Border
+                {
+                    Background = _palette.PillBg,
+                    CornerRadius = new CornerRadius(3),
+                    Padding = new Thickness(4, 0.5, 4, 0.5),
+                    Margin = new Thickness(5, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = CreateText($"x{item.InstanceCount}", 9, FontWeights.SemiBold, _palette.TextMuted)
+                };
+                DockPanel.SetDock(countBadge, Dock.Right);
+                nameRow.Children.Add(countBadge);
+            }
+            nameRow.Children.Add(CreateText(item.Name, 11, FontWeights.Medium, _palette.TextMain, vAlign: VerticalAlignment.Center, trim: true));
+            Grid.SetColumn(nameRow, 0);
+
+            double relRatio = Math.Clamp(item.MetricValue / peakMetric, 0.06, 1.0);
+            var bar = BuildFullProgressBar(relRatio, barBrush, height: 4.5);
+            bar.VerticalAlignment = VerticalAlignment.Center;
+            bar.Margin = new Thickness(0, 0, 6, 0);
+            Grid.SetColumn(bar, 1);
+
+            var valText = CreateText(item.FormattedValue, 11, FontWeights.SemiBold, _palette.TextSub,
+                hAlign: HorizontalAlignment.Right, vAlign: VerticalAlignment.Center);
+            Grid.SetColumn(valText, 2);
+
+            row.Children.Add(nameRow);
+            row.Children.Add(bar);
+            row.Children.Add(valText);
+            listHost.Children.Add(row);
+        }
+
+        stack.Children.Add(listHost);
+        return CreateFixedCard(Card3HeightDip, bottomMargin: 0, stack);
     }
 
     private Canvas BuildCoreBarStrip(IReadOnlyList<CoreLoadSample> loads, double width, double height)
@@ -745,7 +1223,6 @@ public partial class DetailPopoverWindow : Window
         {
             double x = i * (barW + gap);
 
-            // 底槽轨道
             var track = new Border
             {
                 Width = barW,
@@ -799,779 +1276,6 @@ public partial class DetailPopoverWindow : Window
         return canvas;
     }
 
-    private Grid BuildCpuFooterStrip(CpuDetailInfo? detail, MemoryMetrics? mem, BatteryMetrics? battery)
-    {
-        int? procCount = detail?.ProcessCount ?? mem?.ProcessCount;
-        int? threadCount = detail?.ThreadCount ?? mem?.ThreadCount;
-        long? uptime = detail?.UptimeSeconds;
-
-        var parts = new List<string>(3);
-        if (procCount.HasValue && procCount.Value > 0) parts.Add($"进程 {procCount.Value}");
-        if (threadCount.HasValue && threadCount.Value > 0) parts.Add($"线程 {threadCount.Value}");
-        if (uptime.HasValue) parts.Add($"运行 {HardwareFormatter.FormatUptime(uptime.Value)}");
-
-        var leftText = CreateText(
-            parts.Count > 0 ? string.Join("  ", parts) : "实时硬件采样中",
-            10,
-            FontWeights.Medium,
-            _palette.TextMuted,
-            vAlign: VerticalAlignment.Center);
-
-        var row = CreateSplitRow(leftText, battery is not null ? BuildBatteryMiniPill(battery) : null, topMargin: 2);
-        row.Margin = new Thickness(2, 2, 2, 0);
-        return row;
-    }
-
-    private Border BuildBatteryMiniPill(BatteryMetrics battery)
-    {
-        var pill = new Border
-        {
-            Background = _palette.PillBg,
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(6, 2, 6, 2),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        var body = new Border
-        {
-            Width = 14,
-            Height = 8,
-            CornerRadius = new CornerRadius(1.5),
-            BorderThickness = new Thickness(1),
-            BorderBrush = _palette.TextSub,
-            Padding = new Thickness(1),
-            VerticalAlignment = VerticalAlignment.Center,
-            Child = new Border
-            {
-                Width = Math.Clamp(battery.ChargePercent / 100.0 * 10.0, 1.0, 10.0),
-                HorizontalAlignment = HorizontalAlignment.Left,
-                CornerRadius = new CornerRadius(0.5),
-                Background = battery.ChargePercent <= 20 && !battery.IsAcOnline ? _palette.DangerText : _palette.GpuColor
-            }
-        };
-        row.Children.Add(body);
-
-        string text = battery.IsCharging
-            ? $"{battery.ChargePercent}% 充"
-            : battery.PowerRateW.HasValue
-                ? $"{battery.ChargePercent}% {HardwareFormatter.FormatPower(battery.PowerRateW)}"
-                : $"{battery.ChargePercent}%";
-        row.Children.Add(CreateText(text, 10, FontWeights.SemiBold, _palette.TextSub, margin: new Thickness(4, 0, 0, 0)));
-
-        pill.Child = row;
-        return pill;
-    }
-
-    // =========================================================================
-    // 2. GPU 单区详情视图（区分 D0 活跃卡与 D3 深度休眠卡）
-    // =========================================================================
-
-    private void RenderGpuSection(HardwareSnapshot snapshot, BarSlotHitRegion slot)
-    {
-        var gpu = snapshot.Gpus.FirstOrDefault(g =>
-                      !string.IsNullOrEmpty(slot.DeviceId) &&
-                      string.Equals(g.Id, slot.DeviceId, StringComparison.OrdinalIgnoreCase))
-                  ?? (snapshot.Gpus.Count > 0 ? snapshot.Gpus[0] : null);
-
-        if (gpu is null)
-        {
-            SetHeader(slot.Label, _palette.GpuColor, "图形处理器");
-            ContentHost.Children.Add(BuildNoticeCard("暂未检测到对应物理显卡"));
-            return;
-        }
-
-        var accentKind = HardwareFormatter.GetAccentKind(gpu);
-        Brush gpuBrush = accentKind == DeviceAccentKind.IntelGpu ? _palette.IntelColor : _palette.GpuColor;
-        Color gpuAreaColor = accentKind == DeviceAccentKind.IntelGpu ? _palette.IntelAreaColor : _palette.GpuAreaColor;
-
-        if (gpu.IsSleeping)
-        {
-            SetHeader(gpu.ShortName, _palette.TextMuted, CleanGpuModelName(gpu.FullName));
-            ContentHost.Children.Add(BuildSleepingGpuCard(gpu));
-            return;
-        }
-
-        SetHeader(gpu.ShortName, gpuBrush, CleanGpuModelName(gpu.FullName));
-
-        // ① 顶部英雄卡：左侧 240° 温度/功耗环 + 右侧负载、功耗墙、核心与显存频率
-        ContentHost.Children.Add(BuildGpuHeroCard(gpu, gpuBrush));
-
-        // ② 60 秒专属 GPU 负载与温度趋势图
-        ContentHost.Children.Add(BuildGpuHistoryCard(snapshot, gpu, gpuBrush, gpuAreaColor));
-
-        // ③ 显存与引擎/风扇细分卡
-        var detailCard = BuildGpuDetailCard(gpu, gpuBrush);
-        if (detailCard is not null)
-        {
-            ContentHost.Children.Add(detailCard);
-        }
-
-        // ④ Top 5 显存占用进程（NVIDIA NVML 原生采集；核显/无数据时优雅收起或提示）
-        if (gpu.GpuDetail?.TopProcesses is { Count: > 0 } gpuProcs)
-        {
-            ContentHost.Children.Add(BuildTopProcessCard(
-                title: "显存占用排行",
-                rightHint: "按应用聚合",
-                entries: gpuProcs,
-                barBrush: gpuBrush,
-                emptyHint: string.Empty));
-        }
-        else if (gpu.SourceNote?.Contains("NVML", StringComparison.OrdinalIgnoreCase) == true)
-        {
-            ContentHost.Children.Add(BuildTopProcessCard(
-                title: "显存占用排行",
-                rightHint: "按应用聚合",
-                entries: null,
-                barBrush: gpuBrush,
-                emptyHint: snapshot.DetailScope == DetailSectionKind.Gpu ? "当前无活动图形或计算进程" : "正在读取显存进程..."));
-        }
-    }
-
-    private Border BuildSleepingGpuCard(DeviceMetrics gpu)
-    {
-        var card = CreateCard(bottomMargin: 0);
-        var stack = new StackPanel();
-
-        var statusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        statusRow.Children.Add(new Ellipse
-        {
-            Width = 8,
-            Height = 8,
-            Fill = _palette.TextMuted,
-            Margin = new Thickness(0, 0, 7, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        statusRow.Children.Add(CreateText("D3 深度休眠", 13.5, FontWeights.Bold, _palette.TextMain));
-
-        var wattPill = new Border
-        {
-            Background = _palette.PillBg,
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(8, 2.5, 8, 2.5),
-            Child = CreateText("0W", 12, FontWeights.Bold, _palette.TextSub)
-        };
-        stack.Children.Add(CreateSplitRow(statusRow, wattPill, topMargin: 2, bottomMargin: 10));
-
-        var desc = new TextBlock
-        {
-            Text = "当前无图形负载，已跳过底层硬件轮询以保持低功耗休眠。应用唤醒该显卡后将自动恢复温度与频率采集。",
-            FontFamily = UiFont,
-            FontSize = 11,
-            Foreground = _palette.TextSub,
-            TextWrapping = TextWrapping.Wrap,
-            LineHeight = 17,
-            Margin = new Thickness(0, 0, 0, 10)
-        };
-        stack.Children.Add(desc);
-
-        var metaBox = new Border
-        {
-            Background = _palette.PillBg,
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(8, 6, 8, 6),
-            Child = CreateText($"状态来源：{gpu.SourceNote ?? "设备电源管理 D3"}", 10, FontWeights.Medium, _palette.TextMuted)
-        };
-        stack.Children.Add(metaBox);
-
-        card.Child = stack;
-        return card;
-    }
-
-    private Border BuildGpuHeroCard(DeviceMetrics gpu, Brush gpuBrush)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(92) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        double arcProgress = gpu.TemperatureC.HasValue
-            ? Math.Clamp((gpu.TemperatureC.Value - 20.0) / 75.0, 0.05, 1.0)
-            : Math.Clamp((gpu.LoadPercent ?? 0) / 100.0, 0.04, 1.0);
-
-        var ring = BuildArcGauge(
-            size: 86,
-            progress: arcProgress,
-            arcBrush: ResolveTempAccent(gpu.TemperatureC, gpuBrush),
-            primaryText: gpu.TemperatureC.HasValue
-                ? HardwareFormatter.FormatTemperature(gpu.TemperatureC)
-                : HardwareFormatter.FormatLoad(gpu.LoadPercent),
-            primaryBrush: ResolveTempTextBrush(gpu.TemperatureC),
-            secondaryText: gpu.PowerW.HasValue
-                ? HardwareFormatter.FormatPower(gpu.PowerW)
-                : HardwareFormatter.FormatClock(gpu.ClockMHz));
-        Grid.SetColumn(ring, 0);
-
-        var right = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        Grid.SetColumn(right, 2);
-
-        right.Children.Add(CreateSplitRow(
-            CreateText("GPU 负载", 10.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Bottom),
-            CreateText(HardwareFormatter.FormatLoad(gpu.LoadPercent), 18, FontWeights.Bold, _palette.TextMain, hAlign: HorizontalAlignment.Right),
-            bottomMargin: 7));
-
-        var d = gpu.GpuDetail;
-        if (d?.PowerLimitW is float pl && pl > 0 && gpu.PowerW.HasValue)
-        {
-            right.Children.Add(BuildMiniMeterRow(
-                "功耗",
-                gpu.PowerW.Value / pl,
-                $"{HardwareFormatter.FormatPowerValue(gpu.PowerW)}/{pl:0}W",
-                _palette.PowerColor,
-                bottomMargin: 5));
-        }
-
-        // 核心频率 / 显存频率或风扇两列紧排
-        FrameworkElement? rightInfo = d?.FanSpeedPercent is int fan
-            ? CreateLabelValueInline("风扇 ", $"{fan}%")
-            : d?.MemoryClockMHz is float mclk
-                ? CreateLabelValueInline("显存 ", HardwareFormatter.FormatClock(mclk))
-                : null;
-        right.Children.Add(CreateSplitRow(
-            CreateLabelValueInline("核心 ", HardwareFormatter.FormatClock(gpu.ClockMHz)),
-            rightInfo,
-            topMargin: 2));
-
-        if (d?.FanSpeedPercent is not null && d?.MemoryClockMHz is float memClkSecond)
-        {
-            right.Children.Add(CreateLabelValueInline("显存频率 ", $"{memClkSecond:0} MHz", topMargin: 3));
-        }
-
-        grid.Children.Add(ring);
-        grid.Children.Add(right);
-        card.Child = grid;
-        return card;
-    }
-
-    private Border BuildGpuHistoryCard(HardwareSnapshot snapshot, DeviceMetrics gpu, Brush gpuBrush, Color gpuAreaColor)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        var header = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-        var legend = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        legend.Children.Add(CreateText("60秒 趋势", 11, FontWeights.SemiBold, _palette.TextMain, margin: new Thickness(0, 0, 8, 0)));
-        legend.Children.Add(BuildLegendChip(gpuBrush, $"负载 {HardwareFormatter.FormatLoad(gpu.LoadPercent)}"));
-        if (gpu.TemperatureC.HasValue)
-        {
-            legend.Children.Add(BuildLegendChip(_palette.PowerColor, $"温度 {HardwareFormatter.FormatTemperature(gpu.TemperatureC)}"));
-        }
-        header.Children.Add(legend);
-        stack.Children.Add(header);
-
-        List<float?> loadSeries;
-        List<float?> tempSeries;
-        if (snapshot.SelectedGpuHistory is { Count: > 0 } gpuHist)
-        {
-            loadSeries = gpuHist.Select(h => h.LoadPercent).ToList();
-            tempSeries = gpuHist.Select(h => h.TempC).ToList();
-        }
-        else
-        {
-            loadSeries = snapshot.History.Select(h => h.PrimaryGpuLoadPercent).ToList();
-            tempSeries = snapshot.History.Select(h => h.PrimaryGpuTempC).ToList();
-        }
-
-        bool hasTemp = tempSeries.Any(v => v.HasValue);
-        stack.Children.Add(BuildDualSparkline(
-            width: ChartInnerWidthDip,
-            height: 48,
-            primaryValues: loadSeries,
-            primaryMin: 0,
-            primaryMax: 100,
-            primaryBrush: gpuBrush,
-            primaryAreaColor: gpuAreaColor,
-            secondaryValues: hasTemp ? tempSeries : null,
-            secondaryMin: 25,
-            secondaryMax: 95,
-            secondaryBrush: _palette.PowerColor));
-
-        card.Child = stack;
-        return card;
-    }
-
-    private Border? BuildGpuDetailCard(DeviceMetrics gpu, Brush gpuBrush)
-    {
-        var d = gpu.GpuDetail;
-        if (d is null) return null;
-
-        var rows = new List<FrameworkElement>(4);
-
-        // 显存条
-        if (d.VramUsedBytes.HasValue && d.VramTotalBytes is > 0)
-        {
-            double pct = Math.Clamp(d.VramUsedBytes.Value * 100.0 / d.VramTotalBytes.Value, 0, 100);
-            var vramBlock = new StackPanel { Margin = new Thickness(0, 0, 0, 7) };
-            string vramText = $"{HardwareFormatter.FormatGigabytesCompactValue(d.VramUsedBytes.Value)} / {HardwareFormatter.FormatGigabytesCompactValue(d.VramTotalBytes.Value)} GB ({pct:0}%)";
-            vramBlock.Children.Add(CreateSplitRow(
-                CreateText("显存占用", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
-                CreateText(vramText, 10.5, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Center),
-                bottomMargin: 4));
-            vramBlock.Children.Add(BuildFullProgressBar(pct / 100.0, gpuBrush, height: 6));
-            rows.Add(vramBlock);
-        }
-        else if (d.VramUsedBytes.HasValue)
-        {
-            rows.Add(CreateKeyValueRow("共享显存已用", HardwareFormatter.FormatBytesReadable(d.VramUsedBytes.Value), bottomMargin: 5));
-        }
-
-        // 引擎进度条（仅展示当前显卡支持的引擎）
-        if (d.D3d3dPercent.HasValue)
-        {
-            rows.Add(BuildMiniMeterRow("3D 引擎", d.D3d3dPercent.Value / 100.0, $"{d.D3d3dPercent.Value:0}%", gpuBrush, bottomMargin: 4, labelWidth: 54));
-        }
-        if (d.VideoEncodePercent.HasValue)
-        {
-            rows.Add(BuildMiniMeterRow("视频编码", d.VideoEncodePercent.Value / 100.0, $"{d.VideoEncodePercent.Value:0}%", _palette.CpuColor, bottomMargin: 4, labelWidth: 54));
-        }
-        if (d.VideoDecodePercent.HasValue)
-        {
-            rows.Add(BuildMiniMeterRow("视频解码", d.VideoDecodePercent.Value / 100.0, $"{d.VideoDecodePercent.Value:0}%", _palette.RamCacheColor, bottomMargin: 4, labelWidth: 54));
-        }
-        if (d.D3dVideoProcessPercent.HasValue)
-        {
-            rows.Add(BuildMiniMeterRow("视频处理", d.D3dVideoProcessPercent.Value / 100.0, $"{d.D3dVideoProcessPercent.Value:0}%", _palette.RamColor, bottomMargin: 0, labelWidth: 54));
-        }
-
-        if (rows.Count == 0) return null;
-
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-        foreach (var r in rows) stack.Children.Add(r);
-        card.Child = stack;
-        return card;
-    }
-
-    // =========================================================================
-    // 3. RAM 内存单区详情视图
-    // =========================================================================
-
-    private void RenderMemorySection(HardwareSnapshot snapshot)
-    {
-        var mem = snapshot.Memory;
-        SetHeader("RAM", _palette.RamColor, "内存与提交页");
-
-        if (mem is null)
-        {
-            ContentHost.Children.Add(BuildNoticeCard("暂未检测到内存传感器数据"));
-            return;
-        }
-
-        // ① 顶部堆叠构成卡 + 2x2 关键指标格
-        ContentHost.Children.Add(BuildMemoryOverviewCard(mem));
-
-        // ② 60 秒物理内存占用率面积曲线
-        ContentHost.Children.Add(BuildMemoryHistoryCard(snapshot, mem));
-
-        // ③ Top 5 内存进程（按专用工作集排序）
-        ContentHost.Children.Add(BuildTopProcessCard(
-            title: "专用内存排行",
-            rightHint: $"进程 {mem.ProcessCount}",
-            entries: mem.TopProcesses,
-            barBrush: _palette.RamColor,
-            emptyHint: "正在读取进程内存占用..."));
-    }
-
-    private Border BuildMemoryOverviewCard(MemoryMetrics mem)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        // 标题行：已用 / 总量 + 大字百分比
-        string ratio = $"{HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes)} / {HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalTotalBytes)} GB";
-        Brush pctBrush = mem.PhysicalUsedPercent >= 90 ? _palette.DangerText
-            : mem.PhysicalUsedPercent >= 80 ? _palette.WarnText
-            : _palette.RamColor;
-        stack.Children.Add(CreateSplitRow(
-            CreateText(ratio, 15, FontWeights.Bold, _palette.TextMain, vAlign: VerticalAlignment.Center),
-            CreateText($"{mem.PhysicalUsedPercent:0}%", 15, FontWeights.Bold, pctBrush, vAlign: VerticalAlignment.Center),
-            bottomMargin: 7));
-
-        // 三段堆叠构成条：物理实占（紫）+ 系统缓存（青）+ 空闲可用（灰）
-        long total = Math.Max(1, mem.PhysicalTotalBytes);
-        double usedRatio = Math.Clamp((double)mem.PhysicalUsedBytes / total, 0, 1);
-        double cacheRatio = Math.Clamp((double)mem.SystemCacheBytes / total, 0, Math.Max(0, 1 - usedRatio));
-        double freeRatio = Math.Max(0, 1 - usedRatio - cacheRatio);
-
-        var barGrid = new Grid { Height = 9 };
-        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, usedRatio), GridUnitType.Star) });
-        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, cacheRatio), GridUnitType.Star) });
-        barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.001, freeRatio), GridUnitType.Star) });
-
-        var usedSeg = new Border { Background = _palette.RamColor, Margin = new Thickness(0, 0, cacheRatio > 0.01 ? 1.5 : 0, 0) };
-        Grid.SetColumn(usedSeg, 0);
-        var cacheSeg = new Border { Background = _palette.RamCacheColor };
-        Grid.SetColumn(cacheSeg, 1);
-        barGrid.Children.Add(usedSeg);
-        barGrid.Children.Add(cacheSeg);
-
-        var track = new Border
-        {
-            Height = 9,
-            CornerRadius = new CornerRadius(4.5),
-            Background = _palette.TrackBg,
-            ClipToBounds = true,
-            Margin = new Thickness(0, 0, 0, 9),
-            Child = barGrid
-        };
-        stack.Children.Add(track);
-
-        // 2x2 精炼指标格
-        var grid = new Grid();
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
-        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var activeCell = BuildMetricStatTile("物理实占", HardwareFormatter.FormatBytesReadable(mem.PhysicalUsedBytes), _palette.RamColor);
-        Grid.SetRow(activeCell, 0); Grid.SetColumn(activeCell, 0);
-
-        var cacheCell = BuildMetricStatTile("系统缓存", HardwareFormatter.FormatBytesReadable(mem.SystemCacheBytes), _palette.RamCacheColor);
-        Grid.SetRow(cacheCell, 0); Grid.SetColumn(cacheCell, 2);
-
-        Brush commitBrush = mem.CommitPercent >= 92 ? _palette.DangerText
-            : mem.CommitPercent >= 80 ? _palette.WarnText
-            : _palette.TextMain;
-        string commitVal = $"{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes)}/{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitLimitBytes)}G ({mem.CommitPercent:0}%)";
-        var commitCell = BuildMetricStatTile("已提交页", commitVal, null, valueBrushOverride: commitBrush);
-        Grid.SetRow(commitCell, 2); Grid.SetColumn(commitCell, 0);
-
-        string poolVal = $"{HardwareFormatter.FormatBytesReadable(mem.KernelPagedBytes)} / {HardwareFormatter.FormatBytesReadable(mem.KernelNonPagedBytes)}";
-        var poolCell = BuildMetricStatTile("内核分页 / 非分页", poolVal, null);
-        Grid.SetRow(poolCell, 2); Grid.SetColumn(poolCell, 2);
-
-        grid.Children.Add(activeCell);
-        grid.Children.Add(cacheCell);
-        grid.Children.Add(commitCell);
-        grid.Children.Add(poolCell);
-        stack.Children.Add(grid);
-
-        // 可用内存与提交峰值底行
-        stack.Children.Add(CreateSplitRow(
-            CreateText($"可用 {HardwareFormatter.FormatBytesReadable(mem.PhysicalAvailableBytes)}", 10, FontWeights.Medium, _palette.TextMuted),
-            CreateText($"提交峰值 {HardwareFormatter.FormatBytesReadable(mem.CommitPeakBytes)}", 10, FontWeights.Medium, _palette.TextMuted),
-            topMargin: 7));
-
-        card.Child = stack;
-        return card;
-    }
-
-    private Border BuildMemoryHistoryCard(HardwareSnapshot snapshot, MemoryMetrics mem)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        stack.Children.Add(CreateSplitRow(
-            CreateText("60秒 物理内存占用", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
-            CreateText($"{mem.PhysicalUsedPercent:0.0}%", 10.5, FontWeights.SemiBold, _palette.RamColor, vAlign: VerticalAlignment.Center),
-            bottomMargin: 6));
-
-        var memSeries = snapshot.History.Select(h => h.MemoryUsedPercent).ToList();
-        stack.Children.Add(BuildDualSparkline(
-            width: ChartInnerWidthDip,
-            height: 44,
-            primaryValues: memSeries,
-            primaryMin: 0,
-            primaryMax: 100,
-            primaryBrush: _palette.RamColor,
-            primaryAreaColor: _palette.RamAreaColor,
-            secondaryValues: null,
-            secondaryMin: 0,
-            secondaryMax: 100,
-            secondaryBrush: _palette.RamCacheColor));
-
-        card.Child = stack;
-        return card;
-    }
-
-    // =========================================================================
-    // 4. NET 网络单区详情视图（方案 A：大双向波形 + 累计流量 + 物理网卡 + 活跃 TCP 连接排行）
-    // =========================================================================
-
-    private void RenderNetworkSection(HardwareSnapshot snapshot)
-    {
-        var net = snapshot.Network;
-        string headerTitle = net?.PrimaryAdapter is { } adp
-            ? $"{adp.Name}  {HardwareFormatter.FormatLinkSpeed(adp.LinkSpeedBitsPerSec)}"
-            : (net?.ActiveAdapterSummary ?? "网络监控");
-        SetHeader("NET", _palette.NetDownColor, headerTitle);
-
-        if (net is null)
-        {
-            ContentHost.Children.Add(BuildNoticeCard("暂未检测到活动网络接口"));
-            return;
-        }
-
-        // ① 实时上下行大字 + 60 秒大尺寸镜像双向柱状图 + 会话累计流量
-        ContentHost.Children.Add(BuildNetworkTrafficCard(snapshot, net));
-
-        // ② 活动物理网卡详情卡
-        if (net.PrimaryAdapter is not null)
-        {
-            ContentHost.Children.Add(BuildNetworkAdapterCard(net.PrimaryAdapter, net.IsFallbackVirtual));
-        }
-
-        // ③ 活跃 TCP 连接排行（ESTABLISHED 快照，零 ETW 抓包开销）
-        ContentHost.Children.Add(BuildTopProcessCard(
-            title: "活跃 TCP 连接排行",
-            rightHint: "ESTABLISHED",
-            entries: net.TopTcpProcesses,
-            barBrush: _palette.NetDownColor,
-            emptyHint: snapshot.DetailScope == DetailSectionKind.Network ? "当前无活跃 TCP 连接" : "正在统计网络连接..."));
-    }
-
-    private Border BuildNetworkTrafficCard(HardwareSnapshot snapshot, NetworkMetrics net)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        // 实时上下行速率两列
-        var rateGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
-        rateGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        rateGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var downPanel = new StackPanel();
-        downPanel.Children.Add(CreateText("下载速率", 10, FontWeights.Medium, _palette.TextMuted));
-        downPanel.Children.Add(CreateText($"↓ {HardwareFormatter.FormatNetworkSpeed(net.DownloadBytesPerSec)}", 16, FontWeights.Bold, _palette.NetDownColor, margin: new Thickness(0, 1, 0, 0)));
-        Grid.SetColumn(downPanel, 0);
-
-        var upPanel = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right };
-        upPanel.Children.Add(CreateText("上传速率", 10, FontWeights.Medium, _palette.TextMuted, hAlign: HorizontalAlignment.Right));
-        upPanel.Children.Add(CreateText($"↑ {HardwareFormatter.FormatNetworkSpeed(net.UploadBytesPerSec)}", 16, FontWeights.Bold, _palette.NetUpColor, hAlign: HorizontalAlignment.Right, margin: new Thickness(0, 1, 0, 0)));
-        Grid.SetColumn(upPanel, 1);
-
-        rateGrid.Children.Add(downPanel);
-        rateGrid.Children.Add(upPanel);
-        stack.Children.Add(rateGrid);
-
-        // 60 秒 30 柱大尺寸双向镜像柱状图 + 峰值标尺
-        var (histogram, peakBytesPerSec) = BuildBidirectionalNetworkChart(snapshot.History, ChartInnerWidthDip, 64, barCount: 30);
-        stack.Children.Add(histogram);
-
-        stack.Children.Add(CreateSplitRow(
-            CreateText("最近 60 秒双向吞吐", 9.5, FontWeights.Medium, _palette.TextMuted),
-            CreateText($"峰值 {HardwareFormatter.FormatNetworkSpeed(peakBytesPerSec)}", 9.5, FontWeights.Medium, _palette.TextMuted),
-            topMargin: 4,
-            bottomMargin: 8));
-
-        // 本次会话累计流量条
-        var totalGrid = new Grid();
-        totalGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        totalGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        totalGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var rxTile = BuildMetricStatTile("本次累计下载", HardwareFormatter.FormatSessionTraffic(net.SessionDownloadBytes), _palette.NetDownColor);
-        Grid.SetColumn(rxTile, 0);
-        var txTile = BuildMetricStatTile("本次累计上传", HardwareFormatter.FormatSessionTraffic(net.SessionUploadBytes), _palette.NetUpColor);
-        Grid.SetColumn(txTile, 2);
-
-        totalGrid.Children.Add(rxTile);
-        totalGrid.Children.Add(txTile);
-        stack.Children.Add(totalGrid);
-
-        card.Child = stack;
-        return card;
-    }
-
-    private Border BuildNetworkAdapterCard(NetworkAdapterDetail adapter, bool isFallbackVirtual)
-    {
-        var card = CreateCard(bottomMargin: 8);
-        var stack = new StackPanel();
-
-        var leftGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        leftGroup.Children.Add(new Border
-        {
-            Background = _palette.PillBg,
-            CornerRadius = new CornerRadius(4),
-            Padding = new Thickness(5, 1.5, 5, 1.5),
-            Margin = new Thickness(0, 0, 6, 0),
-            Child = CreateText(adapter.InterfaceTypeLabel, 9.5, FontWeights.SemiBold, _palette.TextSub)
-        });
-        leftGroup.Children.Add(CreateText(adapter.Name, 11.5, FontWeights.SemiBold, _palette.TextMain));
-        stack.Children.Add(CreateSplitRow(
-            leftGroup,
-            CreateText(HardwareFormatter.FormatLinkSpeed(adapter.LinkSpeedBitsPerSec), 11, FontWeights.SemiBold, _palette.NetDownColor, vAlign: VerticalAlignment.Center),
-            bottomMargin: 6));
-
-        var ipGrid = new Grid { Margin = new Thickness(0, 0, 0, 5) };
-        ipGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        ipGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        ipGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-        var ipTile = BuildMetricStatTile("IPv4 地址", adapter.IPv4Address ?? "--", null);
-        Grid.SetColumn(ipTile, 0);
-        var gwTile = BuildMetricStatTile("默认网关", adapter.GatewayAddress ?? "--", null);
-        Grid.SetColumn(gwTile, 2);
-        ipGrid.Children.Add(ipTile);
-        ipGrid.Children.Add(gwTile);
-        stack.Children.Add(ipGrid);
-
-        string descText = isFallbackVirtual
-            ? $"{adapter.Description}（回退接口）"
-            : adapter.Description;
-        stack.Children.Add(CreateText(descText, 10, FontWeights.Normal, _palette.TextMuted, trim: true));
-
-        card.Child = stack;
-        return card;
-    }
-
-    // =========================================================================
-    // 5. 通用图形组件（240° 圆弧表、渐变面积双曲线、镜像网速柱图、Top 5 进程卡）
-    // =========================================================================
-
-    private Border BuildTopProcessCard(
-        string title,
-        string rightHint,
-        IReadOnlyList<ProcessUsageEntry>? entries,
-        Brush barBrush,
-        string emptyHint)
-    {
-        var card = CreateCard(bottomMargin: 6);
-        var stack = new StackPanel();
-
-        stack.Children.Add(CreateSplitRow(
-            CreateText(title, 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
-            !string.IsNullOrEmpty(rightHint)
-                ? CreateText(rightHint, 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center)
-                : null,
-            bottomMargin: 6));
-
-        if (entries is null || entries.Count == 0)
-        {
-            stack.Children.Add(CreateText(emptyHint, 10.5, FontWeights.Normal, _palette.TextMuted, margin: new Thickness(0, 2, 0, 2)));
-            card.Child = stack;
-            return card;
-        }
-
-        double peakMetric = Math.Max(0.001, entries[0].MetricValue);
-
-        for (int i = 0; i < entries.Count; i++)
-        {
-            var item = entries[i];
-            var row = new Grid { Margin = new Thickness(0, i == 0 ? 0 : 4, 0, 0) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
-
-            // 左侧：进程名 + 多实例数量徽标
-            var nameRow = new DockPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
-            if (item.InstanceCount > 1)
-            {
-                var countBadge = new Border
-                {
-                    Background = _palette.PillBg,
-                    CornerRadius = new CornerRadius(3),
-                    Padding = new Thickness(4, 0.5, 4, 0.5),
-                    Margin = new Thickness(5, 0, 0, 0),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Child = CreateText($"x{item.InstanceCount}", 9, FontWeights.SemiBold, _palette.TextMuted)
-                };
-                DockPanel.SetDock(countBadge, Dock.Right);
-                nameRow.Children.Add(countBadge);
-            }
-            nameRow.Children.Add(CreateText(item.Name, 11, FontWeights.Medium, _palette.TextMain, vAlign: VerticalAlignment.Center, trim: true));
-            Grid.SetColumn(nameRow, 0);
-
-            // 中段：相对占比微条（按 Top 1 归一化，避免小值全贴 0 看不出梯度）
-            double relRatio = Math.Clamp(item.MetricValue / peakMetric, 0.06, 1.0);
-            var bar = BuildFullProgressBar(relRatio, barBrush, height: 4.5);
-            bar.VerticalAlignment = VerticalAlignment.Center;
-            bar.Margin = new Thickness(0, 0, 6, 0);
-            Grid.SetColumn(bar, 1);
-
-            // 右侧：等宽数值
-            var valText = CreateText(item.FormattedValue, 11, FontWeights.SemiBold, _palette.TextSub,
-                hAlign: HorizontalAlignment.Right, vAlign: VerticalAlignment.Center);
-            Grid.SetColumn(valText, 2);
-
-            row.Children.Add(nameRow);
-            row.Children.Add(bar);
-            row.Children.Add(valText);
-            stack.Children.Add(row);
-        }
-
-        card.Child = stack;
-        return card;
-    }
-
-    private Grid BuildArcGauge(
-        double size,
-        double progress,
-        Brush arcBrush,
-        string primaryText,
-        Brush primaryBrush,
-        string secondaryText)
-    {
-        var container = new Grid
-        {
-            Width = size,
-            Height = size,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-
-        double cx = size / 2.0;
-        double cy = size / 2.0;
-        double radius = (size / 2.0) - 6.0;
-        const double startDeg = 150.0;
-        const double sweepDeg = 240.0;
-
-        container.Children.Add(CreateArcPath(cx, cy, radius, startDeg, sweepDeg, _palette.TrackBg, 6.5));
-
-        double clamped = Math.Clamp(progress, 0.0, 1.0);
-        if (clamped > 0.01)
-        {
-            container.Children.Add(CreateArcPath(cx, cy, radius, startDeg, sweepDeg * clamped, arcBrush, 6.5));
-        }
-
-        var center = new StackPanel
-        {
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 3, 0, 0)
-        };
-        center.Children.Add(CreateText(primaryText, 17, FontWeights.Bold, primaryBrush, hAlign: HorizontalAlignment.Center));
-        center.Children.Add(CreateText(secondaryText, 10.5, FontWeights.SemiBold, _palette.TextMuted, hAlign: HorizontalAlignment.Center, margin: new Thickness(0, 1, 0, 0)));
-        container.Children.Add(center);
-
-        return container;
-    }
-
-    private static Path CreateArcPath(double cx, double cy, double radius, double startDeg, double sweepDeg, Brush stroke, double thickness)
-    {
-        double clampedSweep = Math.Clamp(sweepDeg, 0.5, 359.5);
-        double startRad = startDeg * Math.PI / 180.0;
-        double endRad = (startDeg + clampedSweep) * Math.PI / 180.0;
-
-        var startPt = new Point(cx + radius * Math.Cos(startRad), cy + radius * Math.Sin(startRad));
-        var endPt = new Point(cx + radius * Math.Cos(endRad), cy + radius * Math.Sin(endRad));
-
-        var figure = new PathFigure { StartPoint = startPt, IsClosed = false };
-        figure.Segments.Add(new ArcSegment
-        {
-            Point = endPt,
-            Size = new Size(radius, radius),
-            IsLargeArc = clampedSweep > 180.0,
-            SweepDirection = SweepDirection.Clockwise
-        });
-
-        var geo = new PathGeometry();
-        geo.Figures.Add(figure);
-        geo.Freeze();
-
-        return new Path
-        {
-            Data = geo,
-            Stroke = stroke,
-            StrokeThickness = thickness,
-            StrokeStartLineCap = PenLineCap.Round,
-            StrokeEndLineCap = PenLineCap.Round
-        };
-    }
-
     private Canvas BuildDualSparkline(
         double width,
         double height,
@@ -1592,7 +1296,6 @@ public partial class DetailPopoverWindow : Window
             ClipToBounds = true
         };
 
-        // 两条参考水平虚线
         foreach (double ratio in (double[])[0.33, 0.67])
         {
             double y = Math.Round(height * ratio) + 0.5;
@@ -1609,7 +1312,7 @@ public partial class DetailPopoverWindow : Window
 
         if (primaryValues.Count < 2)
         {
-            var hint = CreateText("正在积累 60 秒走势...", 10, FontWeights.Normal, _palette.TextMuted);
+            var hint = CreateText("正在积累 60 秒趋势...", 10, FontWeights.Normal, _palette.TextMuted);
             Canvas.SetLeft(hint, 0);
             Canvas.SetTop(hint, (height - 14) / 2);
             canvas.Children.Add(hint);
@@ -1619,7 +1322,6 @@ public partial class DetailPopoverWindow : Window
         var primaryPts = BuildSeriesPoints(primaryValues, width, height, primaryMin, primaryMax);
         if (primaryPts.Count >= 2)
         {
-            // 渐变填充面积
             var areaFig = new PathFigure { StartPoint = new Point(primaryPts[0].X, height), IsClosed = true };
             foreach (var pt in primaryPts) areaFig.Segments.Add(new LineSegment(pt, true));
             areaFig.Segments.Add(new LineSegment(new Point(primaryPts[^1].X, height), true));
@@ -1636,10 +1338,9 @@ public partial class DetailPopoverWindow : Window
 
             canvas.Children.Add(new Path { Data = areaGeo, Fill = fillBrush });
 
-            var lineGeo = BuildPolylineGeometry(primaryPts);
             canvas.Children.Add(new Path
             {
-                Data = lineGeo,
+                Data = BuildPolylineGeometry(primaryPts),
                 Stroke = primaryBrush,
                 StrokeThickness = 1.75,
                 StrokeLineJoin = PenLineJoin.Round
@@ -1741,7 +1442,7 @@ public partial class DetailPopoverWindow : Window
             if (u > maxSpeed) maxSpeed = u;
         }
 
-        double scaleMax = Math.Max(64 * 1024.0, maxSpeed); // 至少 64 KB/s 满格，避免极微弱心跳占满全高
+        double scaleMax = Math.Max(64 * 1024.0, maxSpeed);
         double gap = 2.5;
         double barW = Math.Max(4.0, (width - gap * (barCount - 1)) / barCount);
         double maxHalfH = midY - 3.0;
@@ -1751,7 +1452,6 @@ public partial class DetailPopoverWindow : Window
             double x = i * (barW + gap);
             double downH = Math.Max(2.0, Math.Clamp(downSamples[i] / scaleMax, 0, 1) * maxHalfH);
             double upH = Math.Max(2.0, Math.Clamp(upSamples[i] / scaleMax, 0, 1) * maxHalfH);
-
             double opacity = i == barCount - 1 ? 1.0 : (0.52 + 0.44 * (i / (double)barCount));
 
             var downRect = new Border
@@ -1783,98 +1483,136 @@ public partial class DetailPopoverWindow : Window
     }
 
     // =========================================================================
-    // 6. 原子样式辅助方法
+    // 6. 原子定高布局辅助方法
     // =========================================================================
 
-    private Border CreateCard(double bottomMargin) => new()
+    private Border CreateFixedCard(double heightDip, double bottomMargin, UIElement child) => new()
     {
         Width = InnerContentWidthDip,
+        Height = heightDip,
         Background = _palette.CardBg,
         BorderBrush = _palette.CardBorder,
         BorderThickness = new Thickness(1),
         CornerRadius = new CornerRadius(9),
-        Padding = new Thickness(11, 9, 11, 9),
-        Margin = new Thickness(0, 0, 0, bottomMargin)
+        Padding = new Thickness(11, 8, 11, 8),
+        Margin = new Thickness(0, 0, 0, bottomMargin),
+        Child = child
     };
 
-    private Border BuildNoticeCard(string message)
+    private Grid BuildStatGrid2x2(
+        (string Label, string Value, Brush? Dot, Brush? ValBrush) tl,
+        (string Label, string Value, Brush? Dot, Brush? ValBrush) tr,
+        (string Label, string Value, Brush? Dot, Brush? ValBrush) bl,
+        (string Label, string Value, Brush? Dot, Brush? ValBrush) br)
     {
-        var card = CreateCard(bottomMargin: 0);
-        card.Child = CreateText(message, 11, FontWeights.Normal, _palette.TextSub);
-        return card;
+        var grid = new Grid { Height = 68 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(6) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+
+        var c00 = BuildCompactStatTile(tl.Label, tl.Value, tl.Dot, tl.ValBrush);
+        Grid.SetRow(c00, 0); Grid.SetColumn(c00, 0);
+
+        var c02 = BuildCompactStatTile(tr.Label, tr.Value, tr.Dot, tr.ValBrush);
+        Grid.SetRow(c02, 0); Grid.SetColumn(c02, 2);
+
+        var c20 = BuildCompactStatTile(bl.Label, bl.Value, bl.Dot, bl.ValBrush);
+        Grid.SetRow(c20, 2); Grid.SetColumn(c20, 0);
+
+        var c22 = BuildCompactStatTile(br.Label, br.Value, br.Dot, br.ValBrush);
+        Grid.SetRow(c22, 2); Grid.SetColumn(c22, 2);
+
+        grid.Children.Add(c00);
+        grid.Children.Add(c02);
+        grid.Children.Add(c20);
+        grid.Children.Add(c22);
+        return grid;
     }
 
-    private Border BuildWarningBanner(string message) => new()
+    private Border BuildCompactStatTile(string label, string value, Brush? dotBrush, Brush? valueBrushOverride = null)
     {
-        Width = InnerContentWidthDip,
-        Background = _palette.WarnBg,
-        BorderBrush = _palette.WarnBorder,
-        BorderThickness = new Thickness(1),
-        CornerRadius = new CornerRadius(7),
-        Padding = new Thickness(9, 6, 9, 6),
-        Margin = new Thickness(0, 6, 0, 0),
-        Child = new TextBlock
-        {
-            Text = message,
-            FontFamily = UiFont,
-            FontSize = 10,
-            Foreground = _palette.WarnText,
-            TextWrapping = TextWrapping.Wrap,
-            LineHeight = 14.5
-        }
-    };
-
-    private Border BuildMetricStatTile(string label, string value, Brush? dotBrush, Brush? valueBrushOverride = null)
-    {
-        var tile = new Border
-        {
-            Background = _palette.PillBg,
-            CornerRadius = new CornerRadius(6),
-            Padding = new Thickness(8, 5, 8, 5)
-        };
-        var stack = new StackPanel();
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         var top = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         if (dotBrush is not null)
         {
             top.Children.Add(new Ellipse
             {
-                Width = 6,
-                Height = 6,
+                Width = 5.5,
+                Height = 5.5,
                 Fill = dotBrush,
                 Margin = new Thickness(0, 0, 4, 0),
                 VerticalAlignment = VerticalAlignment.Center
             });
         }
-        top.Children.Add(CreateText(label, 9.5, FontWeights.Medium, _palette.TextMuted));
+        top.Children.Add(CreateText(label, 9, FontWeights.Medium, _palette.TextMuted, trim: true));
         stack.Children.Add(top);
-        stack.Children.Add(CreateText(value, 11.5, FontWeights.SemiBold, valueBrushOverride ?? _palette.TextMain,
-            margin: new Thickness(0, 2, 0, 0), trim: true));
-        tile.Child = stack;
-        return tile;
+        stack.Children.Add(CreateText(value, 11, FontWeights.SemiBold, valueBrushOverride ?? _palette.TextMain,
+            margin: new Thickness(0, 1, 0, 0), trim: true));
+
+        return new Border
+        {
+            Background = _palette.PillBg,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 2, 7, 2),
+            Child = stack
+        };
     }
 
-    private Grid BuildMiniMeterRow(string label, double ratio, string valueText, Brush fillBrush, double bottomMargin, double labelWidth = 30)
+    private Border BuildCompactMeterTile(string label, double ratio, string valueText, Brush fillBrush)
     {
-        var row = new Grid { Margin = new Thickness(0, 0, 0, bottomMargin) };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var stack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var top = CreateSplitRow(
+            CreateText(label, 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center),
+            CreateText(valueText, 10.5, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
+            bottomMargin: 3);
+        stack.Children.Add(top);
+        stack.Children.Add(BuildFullProgressBar(ratio, fillBrush, height: 4.5));
 
-        var lbl = CreateText(label, 10, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center);
-        Grid.SetColumn(lbl, 0);
+        return new Border
+        {
+            Background = _palette.PillBg,
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(7, 3, 7, 3),
+            Child = stack
+        };
+    }
 
-        var bar = BuildFullProgressBar(ratio, fillBrush, height: 5);
-        bar.VerticalAlignment = VerticalAlignment.Center;
-        bar.Margin = new Thickness(4, 0, 7, 0);
-        Grid.SetColumn(bar, 1);
+    private Border BuildBatteryMiniPill(BatteryMetrics battery)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var body = new Border
+        {
+            Width = 14,
+            Height = 8,
+            CornerRadius = new CornerRadius(1.5),
+            BorderThickness = new Thickness(1),
+            BorderBrush = _palette.TextSub,
+            Padding = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new Border
+            {
+                Width = Math.Clamp(battery.ChargePercent / 100.0 * 10.0, 1.0, 10.0),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                CornerRadius = new CornerRadius(0.5),
+                Background = battery.ChargePercent <= 20 && !battery.IsAcOnline ? _palette.DangerText : _palette.GpuColor
+            }
+        };
+        row.Children.Add(body);
+        row.Children.Add(CreateText(
+            battery.IsCharging ? $"{battery.ChargePercent}% 充" : $"{battery.ChargePercent}%",
+            9.5, FontWeights.SemiBold, _palette.TextSub, margin: new Thickness(4, 0, 0, 0)));
 
-        var val = CreateText(valueText, 10.5, FontWeights.SemiBold, _palette.TextSub, vAlign: VerticalAlignment.Center);
-        Grid.SetColumn(val, 2);
-
-        row.Children.Add(lbl);
-        row.Children.Add(bar);
-        row.Children.Add(val);
-        return row;
+        return new Border
+        {
+            Background = _palette.PillBg,
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(5, 1.5, 5, 1.5),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = row
+        };
     }
 
     private Border BuildFullProgressBar(double ratio, Brush fillBrush, double height)
@@ -1925,62 +1663,13 @@ public partial class DetailPopoverWindow : Window
         return grid;
     }
 
-    private Grid CreateKeyValueRow(string label, string value, double bottomMargin) =>
-        CreateSplitRow(
-            CreateText(label, 10.5, FontWeights.Medium, _palette.TextMuted),
-            CreateText(value, 10.5, FontWeights.SemiBold, _palette.TextMain),
-            bottomMargin: bottomMargin);
-
-    private TextBlock CreateLabelValueInline(string label, string value, double topMargin = 0)
-    {
-        var tb = new TextBlock
-        {
-            FontFamily = UiFont,
-            FontSize = 10.5,
-            Margin = new Thickness(0, topMargin, 0, 0),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        tb.Inlines.Add(new Run(label) { Foreground = _palette.TextMuted });
-        tb.Inlines.Add(new Run(value) { Foreground = _palette.TextMain, FontWeight = FontWeights.SemiBold });
-        return tb;
-    }
-
-    private static StackPanel BuildLegendChip(Brush colorBrush, string text)
+    private StackPanel BuildDotLegend(Brush dotBrush, string label, double rightMargin, double leftMargin = 0, double bottomMargin = 0)
     {
         var sp = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 9, 0)
-        };
-        sp.Children.Add(new Border
-        {
-            Width = 8,
-            Height = 2.5,
-            CornerRadius = new CornerRadius(1.2),
-            Background = colorBrush,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 4, 0)
-        });
-        sp.Children.Add(new TextBlock
-        {
-            Text = text,
-            FontFamily = UiFont,
-            FontSize = 10,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = colorBrush,
-            VerticalAlignment = VerticalAlignment.Center
-        });
-        return sp;
-    }
-
-    private StackPanel BuildDotLegend(Brush dotBrush, string label, double rightMargin)
-    {
-        var sp = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, rightMargin, 0)
+            Margin = new Thickness(leftMargin, 0, rightMargin, bottomMargin)
         };
         sp.Children.Add(new Border
         {
@@ -2019,14 +1708,6 @@ public partial class DetailPopoverWindow : Window
         if (trim) tb.TextTrimming = TextTrimming.CharacterEllipsis;
         return tb;
     }
-
-    private Brush ResolveTempAccent(float? tempC, Brush normalBrush) =>
-        HardwareFormatter.GetTemperatureAlertLevel(tempC, _config.HighTempThresholdC) switch
-        {
-            TemperatureAlertLevel.Danger => _palette.DangerText,
-            TemperatureAlertLevel.Warning => _palette.WarnText,
-            _ => normalBrush
-        };
 
     private Brush ResolveTempTextBrush(float? tempC) =>
         HardwareFormatter.GetTemperatureAlertLevel(tempC, _config.HighTempThresholdC) switch

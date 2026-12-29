@@ -24,6 +24,11 @@ internal sealed class SensorPipeClient : IDisposable
     private TaskCompletionSource<string>? _pendingDiagTcs;
     private TaskCompletionSource<(bool Ok, bool Enabled, string Error)>? _pendingStartupTcs;
 
+    private readonly object _adhocWaitLock = new();
+    private TaskCompletionSource<HardwareSnapshot>? _pendingAdHocTcs;
+    private DetailSectionKind _pendingAdHocScope;
+    private string? _pendingAdHocDeviceId;
+
     private readonly object _detailLock = new();
     private volatile bool _isConnectedToAgent;
     private volatile bool _isElevatedAgent;
@@ -133,6 +138,7 @@ internal sealed class SensorPipeClient : IDisposable
                     case "snapshot":
                         if (msg.Snapshot is not null)
                         {
+                            TryCompletePendingAdHoc(msg.Snapshot);
                             SnapshotReceived?.Invoke(msg.Snapshot);
                         }
                         break;
@@ -161,6 +167,7 @@ internal sealed class SensorPipeClient : IDisposable
             _isConnectedToAgent = false;
             _pendingDiagTcs?.TrySetCanceled(ct);
             _pendingStartupTcs?.TrySetCanceled(ct);
+            CancelPendingAdHoc();
         }
     }
 
@@ -218,32 +225,104 @@ internal sealed class SensorPipeClient : IDisposable
         }
         else if (scope != DetailSectionKind.Cpu)
         {
-            _localFallback?.ResetCpuDeltaBaseline();
+            _localFallback?.ResetCpuProcessBaseline();
         }
     }
 
-    public void RequestAdHocDetailRefresh(DetailSectionKind scope, string? deviceId = null)
+    /// <summary>
+    /// 请求一次按区详采并短等完整首帧回传（RAM/GPU/NET 实测约 10~15ms，超时则由调用方回退缓存兜底），
+    /// 彻底避免先闪残缺空壳帧再突变内容。
+    /// </summary>
+    public async Task<HardwareSnapshot?> RequestAdHocDetailRefreshAsync(
+        DetailSectionKind scope,
+        string? deviceId = null,
+        int timeoutMs = 80)
     {
         if (_isConnectedToAgent)
         {
-            _ = SendCommandAsync(new SensorPipeCommand(
+            var tcs = new TaskCompletionSource<HardwareSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_adhocWaitLock)
+            {
+                _pendingAdHocTcs?.TrySetCanceled();
+                _pendingAdHocTcs = tcs;
+                _pendingAdHocScope = scope;
+                _pendingAdHocDeviceId = deviceId;
+            }
+
+            await SendCommandAsync(new SensorPipeCommand(
                 "adhoc",
                 DetailScope: scope,
                 DetailDeviceId: deviceId), CancellationToken.None);
-        }
-        else if (_localFallback is not null)
-        {
-            _ = Task.Run(async () =>
+
+            using var cts = new CancellationTokenSource(timeoutMs);
+            try
             {
-                if (scope == DetailSectionKind.Cpu && _localFallback.NeedsCpuDeltaWarmup())
-                {
-                    _localFallback.CaptureCpuDeltaBaseline();
-                    await Task.Delay(150);
-                }
-                var snap = _localFallback.Collect(scope, deviceId, isAdHocRefresh: true);
-                SnapshotReceived?.Invoke(snap);
-            });
+                return await tcs.Task.WaitAsync(cts.Token);
+            }
+            catch
+            {
+                return null;
+            }
         }
+
+        if (_localFallback is not null)
+        {
+            bool needCpuFollowup = scope == DetailSectionKind.Cpu && _localFallback.NeedsCpuProcessBaseline();
+            var snap = await Task.Run(() => _localFallback.Collect(scope, deviceId, isAdHocRefresh: true));
+            SnapshotReceived?.Invoke(snap);
+
+            if (needCpuFollowup)
+            {
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(160);
+                    DetailSectionKind curScope;
+                    string? curDev;
+                    lock (_detailLock)
+                    {
+                        curScope = _detailScope;
+                        curDev = _detailDeviceId;
+                    }
+                    if (curScope == DetailSectionKind.Cpu && _localFallback is not null)
+                    {
+                        var followup = _localFallback.Collect(DetailSectionKind.Cpu, curDev, isAdHocRefresh: true);
+                        SnapshotReceived?.Invoke(followup);
+                    }
+                });
+            }
+
+            return snap;
+        }
+
+        return null;
+    }
+
+    private void TryCompletePendingAdHoc(HardwareSnapshot snapshot)
+    {
+        TaskCompletionSource<HardwareSnapshot>? matched = null;
+        lock (_adhocWaitLock)
+        {
+            if (_pendingAdHocTcs is not null &&
+                snapshot.DetailScope == _pendingAdHocScope &&
+                (string.IsNullOrEmpty(_pendingAdHocDeviceId) ||
+                 string.Equals(snapshot.DetailDeviceId, _pendingAdHocDeviceId, StringComparison.OrdinalIgnoreCase)))
+            {
+                matched = _pendingAdHocTcs;
+                _pendingAdHocTcs = null;
+            }
+        }
+        matched?.TrySetResult(snapshot);
+    }
+
+    private void CancelPendingAdHoc()
+    {
+        TaskCompletionSource<HardwareSnapshot>? pending;
+        lock (_adhocWaitLock)
+        {
+            pending = _pendingAdHocTcs;
+            _pendingAdHocTcs = null;
+        }
+        pending?.TrySetCanceled();
     }
 
     public async Task<string> GetDiagnosticSummaryAsync()

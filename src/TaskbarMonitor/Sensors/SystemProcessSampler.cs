@@ -36,6 +36,7 @@ internal sealed class SystemProcessSampler
 
     private ProcessorPerfSample[]? _prevCoreSamples;
     private long _prevCoreTimestamp;
+    private IReadOnlyList<CoreLoadSample> _cachedPerCoreLoads = [];
 
     private Dictionary<int, ProcessCpuBaseline>? _prevProcessCpu;
     private long _prevProcessTimestamp;
@@ -170,97 +171,88 @@ internal sealed class SystemProcessSampler
     private static extern bool CloseHandle(IntPtr hObject);
 
     /// <summary>
-    /// 判断 CPU 每核与进程差分基线是否新鲜；若弹窗刚打开需先采基线再延迟 ~150ms 出首帧精确数据
+    /// 供常驻主节拍每秒顺手维护每核负载（仅读 1.5KB 内核数组，耗时 &lt; 0.05ms，不扫进程表），
+    /// 保证用户点击 CPU 槽位瞬间 0ms 即可呈现真实每核柱阵。
     /// </summary>
-    public bool NeedsCpuDeltaWarmup()
-    {
-        lock (_lock)
-        {
-            if (_prevCoreSamples is null || _prevProcessCpu is null) return true;
-            double coreAge = (Stopwatch.GetTimestamp() - _prevCoreTimestamp) / (double)Stopwatch.Frequency;
-            double procAge = (Stopwatch.GetTimestamp() - _prevProcessTimestamp) / (double)Stopwatch.Frequency;
-            return coreAge > MaxFreshBaselineAgeSec || procAge > MaxFreshBaselineAgeSec;
-        }
-    }
-
-    /// <summary>
-    /// 仅记录一次初始基线（不阻塞调用方），配合调用方短暂异步延迟后采样即可立即得到精确首帧
-    /// </summary>
-    public void CaptureCpuBaseline()
-    {
-        lock (_lock)
-        {
-            var cores = QueryProcessorPerformanceRaw();
-            if (cores is { Length: > 0 })
-            {
-                _prevCoreSamples = cores;
-                _prevCoreTimestamp = Stopwatch.GetTimestamp();
-            }
-
-            var procs = QueryAllProcessesRaw();
-            if (procs.Count > 0)
-            {
-                _prevProcessCpu = BuildCpuBaselineMap(procs);
-                _prevProcessTimestamp = Stopwatch.GetTimestamp();
-            }
-        }
-    }
-
-    /// <summary>
-    /// 清理差分基线（详情面板切走或关闭时释放，避免持留过期进程字典）
-    /// </summary>
-    public void ResetCpuBaseline()
-    {
-        lock (_lock)
-        {
-            _prevCoreSamples = null;
-            _prevProcessCpu = null;
-            _prevCoreTimestamp = 0;
-            _prevProcessTimestamp = 0;
-        }
-    }
-
-    /// <summary>
-    /// 一次采样同时产出每逻辑核负载、Top 5 CPU 进程以及进程/线程总数（仅在 CPU 详情展开时调用）
-    /// </summary>
-    public (IReadOnlyList<CoreLoadSample> PerCoreLoads, IReadOnlyList<ProcessUsageEntry> TopCpuProcesses, int ProcessCount, int ThreadCount)
-        SampleCpuDetails(int maxTopProcesses = 5)
+    public void UpdatePerCoreLoadsTick()
     {
         lock (_lock)
         {
             long now = Stopwatch.GetTimestamp();
             var curCores = QueryProcessorPerformanceRaw();
-            List<CoreLoadSample> coreLoads = [];
+            if (curCores is not { Length: > 0 }) return;
 
-            if (curCores is { Length: > 0 })
+            double coreAge = _prevCoreTimestamp > 0 ? (now - _prevCoreTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
+            if (_prevCoreSamples is not null && _prevCoreSamples.Length == curCores.Length && coreAge is >= 0.05 and <= MaxFreshBaselineAgeSec)
             {
-                double coreAge = _prevCoreTimestamp > 0 ? (now - _prevCoreTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
-                if (_prevCoreSamples is not null && _prevCoreSamples.Length == curCores.Length && coreAge is >= 0.05 and <= MaxFreshBaselineAgeSec)
+                var coreLoads = new List<CoreLoadSample>(curCores.Length);
+                for (int i = 0; i < curCores.Length; i++)
                 {
-                    coreLoads = new List<CoreLoadSample>(curCores.Length);
-                    for (int i = 0; i < curCores.Length; i++)
+                    long dIdle = curCores[i].IdleTime - _prevCoreSamples[i].IdleTime;
+                    long dKernel = curCores[i].KernelTime - _prevCoreSamples[i].KernelTime;
+                    long dUser = curCores[i].UserTime - _prevCoreSamples[i].UserTime;
+                    long dTotal = dKernel + dUser;
+                    if (dTotal <= 0)
                     {
-                        long dIdle = curCores[i].IdleTime - _prevCoreSamples[i].IdleTime;
-                        long dKernel = curCores[i].KernelTime - _prevCoreSamples[i].KernelTime;
-                        long dUser = curCores[i].UserTime - _prevCoreSamples[i].UserTime;
-                        long dTotal = dKernel + dUser;
-                        if (dTotal <= 0)
-                        {
-                            coreLoads.Add(new CoreLoadSample(0f, 0f));
-                            continue;
-                        }
-
-                        long dActiveKernel = Math.Max(0, dKernel - dIdle);
-                        float userPct = Math.Clamp((float)(dUser * 100.0 / dTotal), 0f, 100f);
-                        float kernelPct = Math.Clamp((float)(dActiveKernel * 100.0 / dTotal), 0f, 100f - userPct);
-                        coreLoads.Add(new CoreLoadSample(userPct, kernelPct));
+                        coreLoads.Add(new CoreLoadSample(0f, 0f));
+                        continue;
                     }
-                }
 
-                _prevCoreSamples = curCores;
-                _prevCoreTimestamp = now;
+                    long dActiveKernel = Math.Max(0, dKernel - dIdle);
+                    float userPct = Math.Clamp((float)(dUser * 100.0 / dTotal), 0f, 100f);
+                    float kernelPct = Math.Clamp((float)(dActiveKernel * 100.0 / dTotal), 0f, 100f - userPct);
+                    coreLoads.Add(new CoreLoadSample(userPct, kernelPct));
+                }
+                _cachedPerCoreLoads = coreLoads;
             }
 
+            _prevCoreSamples = curCores;
+            _prevCoreTimestamp = now;
+        }
+    }
+
+    public IReadOnlyList<CoreLoadSample> GetCachedPerCoreLoads()
+    {
+        lock (_lock)
+        {
+            return _cachedPerCoreLoads;
+        }
+    }
+
+    /// <summary>
+    /// 判断 CPU 进程占用差分基线是否陈旧（仅在首次点开 CPU 分区时为 true，用于触发一次 150ms 后台静默补推）
+    /// </summary>
+    public bool NeedsProcessCpuBaseline()
+    {
+        lock (_lock)
+        {
+            if (_prevProcessCpu is null) return true;
+            double procAge = (Stopwatch.GetTimestamp() - _prevProcessTimestamp) / (double)Stopwatch.Frequency;
+            return procAge > MaxFreshBaselineAgeSec;
+        }
+    }
+
+    /// <summary>
+    /// 清理进程差分基线（详情面板切走或关闭时释放进程字典，但保留极轻的每核常驻基线）
+    /// </summary>
+    public void ResetProcessCpuBaseline()
+    {
+        lock (_lock)
+        {
+            _prevProcessCpu = null;
+            _prevProcessTimestamp = 0;
+        }
+    }
+
+    /// <summary>
+    /// 仅在 CPU 详情展开时按需采样 Top 5 CPU 进程与全机进程/线程总数（每核柱阵直接复用常驻缓存零等待）
+    /// </summary>
+    public (IReadOnlyList<CoreLoadSample> PerCoreLoads, IReadOnlyList<ProcessUsageEntry> TopCpuProcesses, int ProcessCount, int ThreadCount, bool JustInitializedBaseline)
+        SampleCpuDetails(int maxTopProcesses = 5)
+    {
+        lock (_lock)
+        {
+            long now = Stopwatch.GetTimestamp();
             var procs = QueryAllProcessesRaw();
             int procCount = 0;
             int threadCount = 0;
@@ -271,6 +263,7 @@ internal sealed class SystemProcessSampler
             }
 
             IReadOnlyList<ProcessUsageEntry> topCpu = [];
+            bool justInit = false;
             double procAge = _prevProcessTimestamp > 0 ? (now - _prevProcessTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
             if (_prevProcessCpu is not null && procAge is >= 0.05 and <= MaxFreshBaselineAgeSec && procs.Count > 0)
             {
@@ -299,6 +292,10 @@ internal sealed class SystemProcessSampler
                     totalReference: 100.0,
                     formatter: val => string.Create(CultureInfo.InvariantCulture, $"{val:F1}%"));
             }
+            else if (procs.Count > 0)
+            {
+                justInit = true;
+            }
 
             if (procs.Count > 0)
             {
@@ -306,7 +303,7 @@ internal sealed class SystemProcessSampler
                 _prevProcessTimestamp = now;
             }
 
-            return (coreLoads, topCpu, procCount, threadCount);
+            return (_cachedPerCoreLoads, topCpu, procCount, threadCount, justInit);
         }
     }
 

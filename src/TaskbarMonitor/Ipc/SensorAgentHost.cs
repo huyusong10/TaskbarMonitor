@@ -106,7 +106,7 @@ internal static class SensorAgentHost
             }
             if (scope != DetailSectionKind.Cpu)
             {
-                monitor.ResetCpuDeltaBaseline();
+                monitor.ResetCpuProcessBaseline();
             }
         }
 
@@ -180,16 +180,32 @@ internal static class SensorAgentHost
                                 string? reqDeviceId = cmd.DetailScope.HasValue ? cmd.DetailDeviceId : curDeviceId;
                                 if (reqScope == DetailSectionKind.None) reqScope = DetailSectionKind.Cpu;
 
-                                // 首次展开 CPU 分区若尚无近期差分基线，在主锁外先采一次基线并轻等 150ms，
-                                // 这样弹窗点开约 160ms 内即刻显示精确每核柱状图与 Top 5 进程，无需苦等整 1 秒
-                                if (reqScope == DetailSectionKind.Cpu && monitor.NeedsCpuDeltaWarmup())
-                                {
-                                    monitor.CaptureCpuDeltaBaseline();
-                                    await Task.Delay(150, sessionCt);
-                                }
-
+                                // 立即零等待返回首帧（RAM/GPU/NET 在 10~15ms 内即含完整 Top 5，CPU 即含完整每核柱阵）；
+                                // 仅当 CPU 进程差分基线刚初始化时，后台 160ms 后静默补推一帧 Top 5 进程，零阻塞打开窗口
+                                bool needCpuFollowup = reqScope == DetailSectionKind.Cpu && monitor.NeedsCpuProcessBaseline();
                                 var adhocSnap = monitor.Collect(reqScope, reqDeviceId, isAdHocRefresh: true);
                                 await SendAsync(new SensorPipeMessage("snapshot", Snapshot: adhocSnap), sessionCt);
+
+                                if (needCpuFollowup)
+                                {
+                                    _ = Task.Run(async () =>
+                                    {
+                                        try
+                                        {
+                                            await Task.Delay(160, sessionCt);
+                                            var (afterScope, afterDev) = GetDetailTarget();
+                                            if (afterScope == DetailSectionKind.Cpu && server.IsConnected)
+                                            {
+                                                var followup = monitor.Collect(DetailSectionKind.Cpu, afterDev, isAdHocRefresh: true);
+                                                await SendAsync(new SensorPipeMessage("snapshot", Snapshot: followup), sessionCt);
+                                            }
+                                        }
+                                        catch
+                                        {
+                                            // 取消或管道断开时静默退出
+                                        }
+                                    }, sessionCt);
+                                }
                                 break;
 
                             case "diag":

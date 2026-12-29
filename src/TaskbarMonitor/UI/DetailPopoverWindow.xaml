@@ -9,18 +9,18 @@
         ShowInTaskbar="False"
         Topmost="True"
         Width="364"
-        MinWidth="364"
-        MaxWidth="364"
-        SizeToContent="WidthAndHeight"
+        Height="464"
+        SizeToContent="Manual"
         SnapsToDevicePixels="True"
         UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display"
         TextOptions.TextRenderingMode="ClearType"
         PreviewKeyDown="Window_PreviewKeyDown">
 
-    <!-- 外层留 10px 透明边距给柔和阴影；显式锁定外框宽 344 DIP（总宽 364），防止 PerMonitorV2 下透明无边框窗塌缩 -->
+    <!-- 外层留 10px 透明边距给柔和阴影；外框宽高完全由固定常量控制，彻底消除运行期与切区跳变 -->
     <Border x:Name="OuterShell"
             Width="344"
+            Height="444"
             Margin="10"
             CornerRadius="12"
             BorderThickness="1">
@@ -38,9 +38,9 @@
                     Visibility="Collapsed"
                     IsHitTestVisible="False" />
 
-            <StackPanel Margin="12,11,12,11">
-                <!-- 顶部分区标题栏：色块徽标 + 硬件/分区名称 + 任务管理器与设置快捷按钮 -->
-                <Grid Margin="0,0,0,9">
+            <StackPanel Margin="12,10,12,10">
+                <!-- 统一净化标题栏（固定 24 DIP，去按钮）：色块徽标 + 硬件名 + 右侧轻量状态 -->
+                <Grid Height="24" Margin="0,0,0,8">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
@@ -68,52 +68,13 @@
                                    TextTrimming="CharacterEllipsis" />
                     </DockPanel>
 
-                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Button x:Name="TaskMgrButton"
-                                Content="任务管理器"
-                                Click="TaskMgrButton_Click"
-                                Padding="7,2.5"
-                                Margin="0,0,5,0"
-                                FontFamily="Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI"
-                                FontSize="10.5"
-                                Cursor="Hand"
-                                BorderThickness="1">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            BorderBrush="{TemplateBinding BorderBrush}"
-                                            BorderThickness="{TemplateBinding BorderThickness}"
-                                            CornerRadius="5"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                        <Button x:Name="SettingsButton"
-                                Content="设置"
-                                Click="SettingsButton_Click"
-                                Padding="7,2.5"
-                                FontFamily="Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI"
-                                FontSize="10.5"
-                                Cursor="Hand"
-                                BorderThickness="1">
-                            <Button.Template>
-                                <ControlTemplate TargetType="Button">
-                                    <Border Background="{TemplateBinding Background}"
-                                            BorderBrush="{TemplateBinding BorderBrush}"
-                                            BorderThickness="{TemplateBinding BorderThickness}"
-                                            CornerRadius="5"
-                                            Padding="{TemplateBinding Padding}">
-                                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
-                                    </Border>
-                                </ControlTemplate>
-                            </Button.Template>
-                        </Button>
-                    </StackPanel>
+                    <StackPanel x:Name="HeaderRightHost"
+                                Grid.Column="1"
+                                Orientation="Horizontal"
+                                VerticalAlignment="Center" />
                 </Grid>
 
-                <!-- 单区垂直图形化内容容器（CPU / GPU / RAM / NET 独立视图按点击槽位即时切换） -->
+                <!-- 统一三卡片固定高度内容区（活跃四区严格等高 444 DIP，休眠卡精简 148 DIP） -->
                 <StackPanel x:Name="ContentHost" />
             </StackPanel>
         </Grid>

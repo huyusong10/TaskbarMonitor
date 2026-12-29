@@ -39,6 +39,7 @@ public partial class App : Application
     private bool _cachedSystemLightTheme;
     private int _envRefreshPending;
     private int _trayAlignTickCounter;
+    private int _detailOpenGeneration;
 
     public App() : this(spawnedByElevatedParent: false) { }
 
@@ -74,7 +75,6 @@ public partial class App : Application
 
         _detailPopover = new DetailPopoverWindow(
             _config,
-            ShowNativeMenuAt,
             isPointerClickingOnBar: () => _childHost.IsPointerClickingOnBar(),
             onActiveSlotChanged: HandleActiveSlotChanged,
             onSwitchAdjacentSlot: SwitchAdjacentDetailSlot);
@@ -257,6 +257,7 @@ public partial class App : Application
         var hit = _barRenderer.HitTest(clientXpx);
         if (hit is null)
         {
+            Interlocked.Increment(ref _detailOpenGeneration);
             _detailPopover.HidePopover();
             return;
         }
@@ -266,12 +267,12 @@ public partial class App : Application
         {
             if (string.Equals(_detailPopover.ActiveSlot?.SlotKey, hit.SlotKey, StringComparison.OrdinalIgnoreCase))
             {
+                Interlocked.Increment(ref _detailOpenGeneration);
                 _detailPopover.HidePopover();
                 return;
             }
 
-            _detailPopover.ShowOrSwitchToSlot(hit, _childHost, _latestSnapshot);
-            _sensorClient.RequestAdHocDetailRefresh(hit.Kind, hit.DeviceId);
+            _ = OpenOrSwitchSlotWaitFirstAsync(hit);
             return;
         }
 
@@ -280,8 +281,7 @@ public partial class App : Application
             return;
         }
 
-        _detailPopover.ShowOrSwitchToSlot(hit, _childHost, _latestSnapshot);
-        _sensorClient.RequestAdHocDetailRefresh(hit.Kind, hit.DeviceId);
+        _ = OpenOrSwitchSlotWaitFirstAsync(hit);
     }
 
     private void SwitchAdjacentDetailSlot(int delta)
@@ -293,14 +293,52 @@ public partial class App : Application
             return;
         }
 
-        _detailPopover.ShowOrSwitchToSlot(next, _childHost, _latestSnapshot);
-        _sensorClient.RequestAdHocDetailRefresh(next.Kind, next.DeviceId);
+        _ = OpenOrSwitchSlotWaitFirstAsync(next);
+    }
+
+    /// <summary>
+    /// 短等完整首帧直出（上限 80ms，RAM/GPU/NET 实测约 10~15ms，CPU 含常驻每核柱阵约 10ms）：
+    /// 先立即点亮任务栏底部细指示条提供 0ms 触觉反馈，待详采快照返回后一次性渲染并弹窗/切区，
+    /// 彻底消除先闪残缺空壳再回填变大的视觉跳变；带请求代次防快速连点竞态。
+    /// </summary>
+    private async Task OpenOrSwitchSlotWaitFirstAsync(BarSlotHitRegion targetSlot)
+    {
+        int gen = Interlocked.Increment(ref _detailOpenGeneration);
+
+        _sensorClient.SetDetailTarget(targetSlot.Kind, targetSlot.DeviceId);
+        if (_barRenderer.SetActiveSlot(targetSlot.SlotKey))
+        {
+            AttachAndRenderBar(forceRender: false);
+        }
+
+        // D3 休眠显卡无底层硬件轮询需求，直接一步秒出精简休眠卡，零等待
+        bool isKnownSleepingGpu = targetSlot.Kind == DetailSectionKind.Gpu &&
+            (_latestSnapshot?.Gpus.Any(g =>
+                string.Equals(g.Id, targetSlot.DeviceId, StringComparison.OrdinalIgnoreCase) && g.IsSleeping) == true);
+
+        HardwareSnapshot? freshSnap = isKnownSleepingGpu
+            ? _latestSnapshot
+            : await _sensorClient.RequestAdHocDetailRefreshAsync(targetSlot.Kind, targetSlot.DeviceId, timeoutMs: 80);
+
+        if (gen != Volatile.Read(ref _detailOpenGeneration))
+        {
+            return;
+        }
+
+        if (freshSnap is not null)
+        {
+            _latestSnapshot = freshSnap;
+        }
+
+        var refreshedSlot = _barRenderer.FindSlotByKey(targetSlot.SlotKey) ?? targetSlot;
+        _detailPopover.ShowOrSwitchToSlot(refreshedSlot, _childHost, _latestSnapshot);
     }
 
     private void HandleActiveSlotChanged(BarSlotHitRegion? activeSlot)
     {
         if (activeSlot is null)
         {
+            Interlocked.Increment(ref _detailOpenGeneration);
             _sensorClient.SetDetailTarget(DetailSectionKind.None, null);
         }
         else
@@ -316,6 +354,7 @@ public partial class App : Application
 
     private void ShowNativeMenuAt(NativeMethods.POINT screenPoint)
     {
+        Interlocked.Increment(ref _detailOpenGeneration);
         _detailPopover.HidePopover();
         _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
     }
@@ -554,7 +593,19 @@ public partial class App : Application
 
         menu.AddSeparator();
 
-        // 9. 诊断与退出
+        // 9. 工具、诊断与退出
+        menu.AddItem("打开任务管理器", () =>
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("启动任务管理器失败", ex);
+            }
+        });
+
         menu.AddItem("传感器与降级状态", () =>
         {
             _ = Task.Run(async () =>
