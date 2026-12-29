@@ -1,0 +1,440 @@
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
+using TaskbarMonitor.Infrastructure;
+using TaskbarMonitor.Models;
+
+namespace TaskbarMonitor.Taskbar;
+
+/// <summary>
+/// 纯 Win32 分层任务栏子窗宿主（方案 C 核心）：
+/// 在普通权限 UI 进程中直接以 WS_CHILD | WS_CLIPSIBLINGS | WS_EX_LAYERED 创建为 Shell_TrayWnd 的子窗，
+/// 置顶于 DesktopWindowContentBridge（Win11 XAML 任务栏层）上方，通过 UpdateLayeredWindow 贴 32 位透明位图。
+/// 随任务栏内核级一体抬升：切窗口、Alt+Tab、悬浮任务栏图标绝对 0 闪烁，左键与右键消息 100% 直达。
+/// </summary>
+internal sealed class TaskbarChildHost : IDisposable
+{
+    private readonly AppConfig _config;
+    private readonly Action _onLeftClick;
+    private readonly Action<NativeMethods.POINT> _onRightClick;
+    private readonly Action _onTaskbarRecreated;
+    private readonly Action _onDragOffsetChanged;
+
+    private readonly string _windowClassName;
+    private readonly IntPtr _hInstance;
+    private readonly IntPtr _arrowCursor;
+    private readonly NativeMethods.WndProcDelegate _wndProcDelegate;
+    private readonly HwndSource _broadcastListener;
+    private readonly uint _taskbarCreatedMsgId;
+
+    private IntPtr _childHwnd;
+    private IntPtr _parentTaskbarHwnd;
+    private TaskbarTracker.MonitorTaskbarInfo? _currentTaskbar;
+
+    // 复用的 32 位预乘 BGRA 离屏 DIB 缓冲，仅尺寸变更时重建，零 GDI 句柄泄漏
+    private IntPtr _memDc;
+    private IntPtr _hBitmap;
+    private IntPtr _oldBitmap;
+    private IntPtr _dibBits;
+    private int _dibWidth;
+    private int _dibHeight;
+    private int _lastXRel = int.MinValue;
+    private int _lastYRel = int.MinValue;
+
+    private bool _leftButtonDown;
+    private bool _hasDragged;
+    private NativeMethods.POINT _dragStartCursor;
+    private double _dragStartOffsetDip;
+    private bool _disposed;
+
+    public IntPtr ChildHandle => _childHwnd;
+    public TaskbarTracker.MonitorTaskbarInfo? CurrentTaskbar => _currentTaskbar;
+
+    public TaskbarChildHost(
+        AppConfig config,
+        Action onLeftClick,
+        Action<NativeMethods.POINT> onRightClick,
+        Action onTaskbarRecreated,
+        Action onDragOffsetChanged)
+    {
+        _config = config;
+        _onLeftClick = onLeftClick;
+        _onRightClick = onRightClick;
+        _onTaskbarRecreated = onTaskbarRecreated;
+        _onDragOffsetChanged = onDragOffsetChanged;
+
+        _hInstance = NativeMethods.GetModuleHandleW(null);
+        _arrowCursor = NativeMethods.LoadCursorW(IntPtr.Zero, new IntPtr(NativeMethods.IDC_ARROW));
+        _windowClassName = $"TaskbarMonitorChildHost_{Environment.ProcessId}";
+        _wndProcDelegate = ChildWndProc;
+
+        var wc = new NativeMethods.WNDCLASSEX
+        {
+            CbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEX>(),
+            LpfnWndProc = _wndProcDelegate,
+            HInstance = _hInstance,
+            HCursor = _arrowCursor,
+            LpszClassName = _windowClassName
+        };
+        if (NativeMethods.RegisterClassExW(ref wc) == 0)
+        {
+            AppLogger.Warn($"注册任务栏子窗类失败 (err={Marshal.GetLastWin32Error()})");
+        }
+
+        // 独立隐藏顶层消息窗专门接收 Explorer 重启广播 TaskbarCreated，不干扰任务栏子窗消息队列
+        _taskbarCreatedMsgId = NativeMethods.RegisterWindowMessage("TaskbarCreated");
+        _broadcastListener = new HwndSource(new HwndSourceParameters("TaskbarMonitor_BroadcastListener")
+        {
+            PositionX = -32000,
+            PositionY = -32000,
+            Width = 0,
+            Height = 0,
+            WindowStyle = unchecked((int)0x80000000),
+            ExtendedWindowStyle = (int)NativeMethods.WS_EX_TOOLWINDOW
+        });
+        _broadcastListener.AddHook(BroadcastWndProc);
+    }
+
+    private IntPtr BroadcastWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (_taskbarCreatedMsgId != 0 && (uint)msg == _taskbarCreatedMsgId)
+        {
+            AppLogger.Info("收到 TaskbarCreated 广播，正在重新挂载任务栏子窗");
+            DestroyChildWindow();
+            _onTaskbarRecreated();
+        }
+        return IntPtr.Zero;
+    }
+
+    /// <summary>
+    /// 刷新目标任务栏句柄；若首次挂载、切换显示器或 Explorer 重启则自动在目标 Shell_TrayWnd 内重建子窗
+    /// </summary>
+    public bool EnsureAttachedToTaskbar()
+    {
+        var tb = TaskbarTracker.GetTargetTaskbar(_config.TargetMonitorDeviceName);
+        _currentTaskbar = tb;
+        if (tb is null || tb.TaskbarHandle == IntPtr.Zero)
+        {
+            DestroyChildWindow();
+            return false;
+        }
+
+        bool needRecreate = _childHwnd == IntPtr.Zero
+                            || !NativeMethods.IsWindow(_childHwnd)
+                            || _parentTaskbarHwnd != tb.TaskbarHandle
+                            || !NativeMethods.IsWindow(_parentTaskbarHwnd);
+
+        if (!needRecreate)
+        {
+            return true;
+        }
+
+        DestroyChildWindow();
+
+        int initW = Math.Max(120, _dibWidth);
+        int initH = Math.Max(38, _dibHeight);
+        const uint style = NativeMethods.WS_CHILD | NativeMethods.WS_CLIPSIBLINGS | NativeMethods.WS_VISIBLE;
+
+        _childHwnd = NativeMethods.CreateWindowExW(
+            NativeMethods.WS_EX_LAYERED,
+            _windowClassName,
+            "TaskbarMonitor",
+            style,
+            8,
+            5,
+            initW,
+            initH,
+            tb.TaskbarHandle,
+            IntPtr.Zero,
+            _hInstance,
+            IntPtr.Zero);
+
+        if (_childHwnd == IntPtr.Zero)
+        {
+            AppLogger.Error($"创建任务栏子窗失败 (parent=0x{tb.TaskbarHandle:X}, err={Marshal.GetLastWin32Error()})");
+            return false;
+        }
+
+        _parentTaskbarHwnd = tb.TaskbarHandle;
+        _lastXRel = int.MinValue;
+        _lastYRel = int.MinValue;
+
+        // 置顶于目标任务栏子窗 Z-order 最前方，稳定覆盖底层的 DesktopWindowContentBridge
+        _ = NativeMethods.SetWindowPos(
+            _childHwnd,
+            NativeMethods.HWND_TOP,
+            0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+
+        AppLogger.Info($"已将纯 Win32 分层子窗挂载至任务栏 (child=0x{_childHwnd:X}, parent=0x{_parentTaskbarHwnd:X}, mon={tb.DeviceName})");
+        return true;
+    }
+
+    /// <summary>
+    /// 将离屏光栅化好的 32 位预乘 BGRA 像素缓冲通过 UpdateLayeredWindow 原子提交到任务栏子窗
+    /// </summary>
+    public void Present(byte[] pbgraPixels, int widthPx, int heightPx)
+    {
+        if (_disposed || widthPx <= 0 || heightPx <= 0) return;
+        if (!EnsureAttachedToTaskbar() || _currentTaskbar is null) return;
+
+        EnsureDibSurface(widthPx, heightPx);
+        if (_dibBits == IntPtr.Zero || _memDc == IntPtr.Zero) return;
+
+        int expectedBytes = widthPx * heightPx * 4;
+        if (pbgraPixels.Length < expectedBytes) return;
+
+        Marshal.Copy(pbgraPixels, 0, _dibBits, expectedBytes);
+        CommitLayeredFrame(_currentTaskbar, widthPx, heightPx);
+    }
+
+    /// <summary>
+    /// 仅更新位置（如解锁横向拖动或靠右托盘宽度变化时），直接复用已绘制好的 DIB 表面零重绘
+    /// </summary>
+    public void RepositionOnly()
+    {
+        if (_disposed || _dibWidth <= 0 || _dibHeight <= 0 || _dibBits == IntPtr.Zero) return;
+        if (!EnsureAttachedToTaskbar() || _currentTaskbar is null) return;
+        CommitLayeredFrame(_currentTaskbar, _dibWidth, _dibHeight);
+    }
+
+    public NativeMethods.RECT GetScreenBoundsPx()
+    {
+        if (_childHwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_childHwnd, out var rect))
+        {
+            return rect;
+        }
+        return default;
+    }
+
+    public void ForceRevealAndReset()
+    {
+        _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
+        _config.Save();
+        _lastXRel = int.MinValue;
+        _lastYRel = int.MinValue;
+        if (EnsureAttachedToTaskbar() && _childHwnd != IntPtr.Zero)
+        {
+            _ = NativeMethods.ShowWindow(_childHwnd, NativeMethods.SW_SHOWNOACTIVATE);
+            RepositionOnly();
+        }
+    }
+
+    private void CommitLayeredFrame(TaskbarTracker.MonitorTaskbarInfo tb, int widthPx, int heightPx)
+    {
+        int offsetPx = (int)Math.Round(_config.HorizontalOffsetDip * tb.Scale);
+        int xRel;
+        if (_config.DockAlignment == TaskbarDockAlignment.Right)
+        {
+            int trayRelLeft = tb.TrayAreaLeftPx.HasValue
+                ? tb.TrayAreaLeftPx.Value - tb.TaskbarRectPx.Left
+                : tb.TaskbarRectPx.Width - (int)Math.Round(84 * tb.Scale);
+            xRel = trayRelLeft - widthPx - offsetPx;
+        }
+        else
+        {
+            xRel = offsetPx;
+        }
+
+        int maxXRel = Math.Max(0, tb.TaskbarRectPx.Width - widthPx);
+        xRel = Math.Clamp(xRel, 0, maxXRel);
+        int yRel = Math.Max(0, (tb.TaskbarRectPx.Height - heightPx) / 2);
+
+        // Win8+ WS_CHILD + WS_EX_LAYERED 的 UpdateLayeredWindow pptDst 使用父窗客户区相对坐标
+        var ptDst = new NativeMethods.POINT { X = xRel, Y = yRel };
+        var sz = new NativeMethods.SIZE { Cx = widthPx, Cy = heightPx };
+        var ptSrc = new NativeMethods.POINT { X = 0, Y = 0 };
+        var blend = new NativeMethods.BLENDFUNCTION
+        {
+            BlendOp = NativeMethods.AC_SRC_OVER,
+            BlendFlags = 0,
+            SourceConstantAlpha = 255,
+            AlphaFormat = NativeMethods.AC_SRC_ALPHA
+        };
+
+        IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
+        try
+        {
+            _ = NativeMethods.UpdateLayeredWindow(
+                _childHwnd,
+                screenDc,
+                ref ptDst,
+                ref sz,
+                _memDc,
+                ref ptSrc,
+                0,
+                ref blend,
+                NativeMethods.ULW_ALPHA);
+        }
+        finally
+        {
+            _ = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+
+        _lastXRel = xRel;
+        _lastYRel = yRel;
+
+        // 若任务栏重建内部子窗把我们挤到下层，确保回到父窗最顶层（仍在 DesktopWindowContentBridge 之上）
+        if (NativeMethods.GetWindow(_parentTaskbarHwnd, NativeMethods.GW_CHILD) != _childHwnd)
+        {
+            _ = NativeMethods.SetWindowPos(
+                _childHwnd,
+                NativeMethods.HWND_TOP,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+        }
+    }
+
+    private void EnsureDibSurface(int widthPx, int heightPx)
+    {
+        if (_memDc != IntPtr.Zero && _hBitmap != IntPtr.Zero && _dibWidth == widthPx && _dibHeight == heightPx)
+        {
+            return;
+        }
+
+        ReleaseDibSurface();
+
+        IntPtr screenDc = NativeMethods.GetDC(IntPtr.Zero);
+        try
+        {
+            _memDc = NativeMethods.CreateCompatibleDC(screenDc);
+            var bmi = new NativeMethods.BITMAPINFOHEADER
+            {
+                BiSize = (uint)Marshal.SizeOf<NativeMethods.BITMAPINFOHEADER>(),
+                BiWidth = widthPx,
+                BiHeight = -heightPx, // 负高度表示自上而下扫描行，与 WPF RenderTargetBitmap 像素序完全一致
+                BiPlanes = 1,
+                BiBitCount = 32,
+                BiCompression = 0
+            };
+            _hBitmap = NativeMethods.CreateDIBSection(_memDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+            if (_hBitmap != IntPtr.Zero)
+            {
+                _oldBitmap = NativeMethods.SelectObject(_memDc, _hBitmap);
+                _dibWidth = widthPx;
+                _dibHeight = heightPx;
+            }
+        }
+        finally
+        {
+            _ = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
+        }
+    }
+
+    private void ReleaseDibSurface()
+    {
+        if (_memDc != IntPtr.Zero && _oldBitmap != IntPtr.Zero)
+        {
+            _ = NativeMethods.SelectObject(_memDc, _oldBitmap);
+            _oldBitmap = IntPtr.Zero;
+        }
+        if (_hBitmap != IntPtr.Zero)
+        {
+            _ = NativeMethods.DeleteObject(_hBitmap);
+            _hBitmap = IntPtr.Zero;
+        }
+        if (_memDc != IntPtr.Zero)
+        {
+            _ = NativeMethods.DeleteDC(_memDc);
+            _memDc = IntPtr.Zero;
+        }
+        _dibBits = IntPtr.Zero;
+        _dibWidth = 0;
+        _dibHeight = 0;
+    }
+
+    private IntPtr ChildWndProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
+    {
+        switch (msg)
+        {
+            case NativeMethods.WM_SETCURSOR:
+                if (_arrowCursor != IntPtr.Zero)
+                {
+                    _ = NativeMethods.SetCursor(_arrowCursor);
+                    return new IntPtr(1);
+                }
+                break;
+
+            case NativeMethods.WM_LBUTTONDOWN:
+                _leftButtonDown = true;
+                _hasDragged = false;
+                _dragStartCursor = NativeMethods.GetCursorScreenPosition();
+                _dragStartOffsetDip = _config.HorizontalOffsetDip;
+                _ = NativeMethods.SetCapture(hwnd);
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_MOUSEMOVE:
+                if (_leftButtonDown && !_config.LockPosition && _currentTaskbar is not null)
+                {
+                    var now = NativeMethods.GetCursorScreenPosition();
+                    int dxPx = now.X - _dragStartCursor.X;
+                    if (_hasDragged || Math.Abs(dxPx) >= 5)
+                    {
+                        _hasDragged = true;
+                        double deltaDip = dxPx / _currentTaskbar.Scale;
+                        double signedDelta = _config.DockAlignment == TaskbarDockAlignment.Right ? -deltaDip : deltaDip;
+                        double maxOffsetDip = Math.Max(0, (_currentTaskbar.TaskbarRectPx.Width - _dibWidth) / _currentTaskbar.Scale);
+                        _config.HorizontalOffsetDip = Math.Clamp(Math.Round(_dragStartOffsetDip + signedDelta), 0, maxOffsetDip);
+                        RepositionOnly();
+                        _onDragOffsetChanged();
+                    }
+                }
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_LBUTTONUP:
+                if (_leftButtonDown)
+                {
+                    _leftButtonDown = false;
+                    _ = NativeMethods.ReleaseCapture();
+                    if (_hasDragged)
+                    {
+                        _hasDragged = false;
+                        _config.Save();
+                    }
+                    else
+                    {
+                        // 同步栈帧内直接响应左键点击，享有完整的 Win32 前台激活权，彻底消除异步焦点锁问题
+                        _onLeftClick();
+                    }
+                }
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_CAPTURECHANGED:
+                _leftButtonDown = false;
+                _hasDragged = false;
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_RBUTTONUP:
+                _onRightClick(NativeMethods.GetCursorScreenPosition());
+                return IntPtr.Zero;
+        }
+
+        return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    private void DestroyChildWindow()
+    {
+        if (_childHwnd != IntPtr.Zero)
+        {
+            if (NativeMethods.IsWindow(_childHwnd))
+            {
+                _ = NativeMethods.DestroyWindow(_childHwnd);
+            }
+            _childHwnd = IntPtr.Zero;
+        }
+        _parentTaskbarHwnd = IntPtr.Zero;
+        _lastXRel = int.MinValue;
+        _lastYRel = int.MinValue;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        DestroyChildWindow();
+        ReleaseDibSurface();
+        _broadcastListener.RemoveHook(BroadcastWndProc);
+        _broadcastListener.Dispose();
+        _ = NativeMethods.UnregisterClassW(_windowClassName, _hInstance);
+    }
+}

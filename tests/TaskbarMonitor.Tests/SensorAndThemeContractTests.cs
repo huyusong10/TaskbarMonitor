@@ -1,4 +1,5 @@
 using System.Net.NetworkInformation;
+using TaskbarMonitor.Ipc;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
 using TaskbarMonitor.UI;
@@ -97,5 +98,42 @@ public sealed class SensorAndThemeContractTests
         Assert.False(BarThemePalette.PrefersDarkPopover(TaskbarColorTheme.SemanticColor));
         Assert.True(BarThemePalette.PrefersDarkPopover(TaskbarColorTheme.Obsidian));
         Assert.True(BarThemePalette.PrefersDarkPopover(TaskbarColorTheme.CyberCyan));
+    }
+
+    [Fact]
+    public void PipeSddl_RestrictsToCurrentUserSidAndMediumIntegrityLabel()
+    {
+        string sddl = ProcessElevationHelper.BuildCurrentUserMediumPipeSddl("S-1-5-21-100-200-300-1001");
+        Assert.Equal("D:(A;;GA;;;S-1-5-21-100-200-300-1001)S:(ML;;NW;;;ME)", sddl);
+    }
+
+    [Fact]
+    public void SensorPipeProtocol_RoundTripsCommandAndSnapshotMessage()
+    {
+        var cmd = new SensorPipeCommand("config", IntervalMs: 2000, DetailOpen: true);
+        var restoredCmd = SensorPipeProtocol.DeserializeCommand(SensorPipeProtocol.SerializeCommand(cmd));
+        Assert.NotNull(restoredCmd);
+        Assert.Equal("config", restoredCmd.Cmd);
+        Assert.Equal(2000, restoredCmd.IntervalMs);
+        Assert.True(restoredCmd.DetailOpen);
+
+        var snap = new HardwareSnapshot(
+            Cpu: new DeviceMetrics("cpu:0", "CPU", "Core i9-14900K", false, 68f, 112f, 5400f, 14f),
+            Memory: new MemoryMetrics(32_000_000_000, 22_000_000_000, 10_000_000_000, 5_000_000_000, 35_000_000_000, 44_000_000_000, 40_000_000_000, 1_000_000_000, 1_000_000_000, 300, 6000),
+            Gpus: [new DeviceMetrics("nv:PCI\\1", "5060Ti", "RTX 5060 Ti", true, 42f, 24f, 1800f, 12f)],
+            Network: new NetworkMetrics(4_200_000, 1_500_000, "以太网", false),
+            Battery: null,
+            History: [new TelemetryHistoryPoint(68f, 112f, 42f, 24f, 4_200_000, 1_500_000)],
+            IsPawnIoInstalled: true,
+            Timestamp: new DateTime(2026, 12, 29, 13, 30, 0),
+            DiagnosticSummary: null);
+
+        var msg = new SensorPipeMessage("snapshot", Snapshot: snap, IsElevatedAgent: true);
+        var restoredMsg = SensorPipeProtocol.DeserializeMessage(SensorPipeProtocol.SerializeMessage(msg));
+        Assert.NotNull(restoredMsg);
+        Assert.Equal("snapshot", restoredMsg.Type);
+        Assert.NotNull(restoredMsg.Snapshot);
+        Assert.Equal("5060Ti", restoredMsg.Snapshot.Gpus[0].ShortName);
+        Assert.Equal(4_200_000, restoredMsg.Snapshot.History[0].NetDownBytesPerSec);
     }
 }

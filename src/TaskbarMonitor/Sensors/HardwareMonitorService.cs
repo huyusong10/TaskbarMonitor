@@ -103,7 +103,9 @@ public sealed class HardwareMonitorService : IDisposable
                     CpuTempC: cpu?.TemperatureC,
                     CpuPowerW: cpu?.PowerW,
                     PrimaryGpuTempC: primaryGpu?.TemperatureC,
-                    PrimaryGpuPowerW: primaryGpu?.PowerW));
+                    PrimaryGpuPowerW: primaryGpu?.PowerW,
+                    NetDownBytesPerSec: network?.DownloadBytesPerSec ?? 0,
+                    NetUpBytesPerSec: network?.UploadBytesPerSec ?? 0));
             }
 
             _lastAdapters = adapters;

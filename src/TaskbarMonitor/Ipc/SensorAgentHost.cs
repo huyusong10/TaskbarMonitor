@@ -1,0 +1,218 @@
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using TaskbarMonitor.Infrastructure;
+using TaskbarMonitor.Sensors;
+using TaskbarMonitor.Taskbar;
+
+namespace TaskbarMonitor.Ipc;
+
+/// <summary>
+/// 无头高权限采集代理（TaskbarMonitor.exe --sensor）：
+/// 不加载任何 WPF 界面模块，仅承载 PawnIO/LHM/NVML/内存/网速硬件采集与计划任务自启操作，
+/// 通过命名管道向普通权限 UI 进程推送遥测快照，并监听父 UI 进程存活防止产生孤儿进程。
+/// </summary>
+internal static class SensorAgentHost
+{
+    private const string AgentMutexName = @"Local\TaskbarMonitor_SensorAgent_v2";
+
+    public static int Run(int? parentPid)
+    {
+        using var mutex = new Mutex(true, AgentMutexName, out bool createdNew);
+        if (!createdNew)
+        {
+            return 0;
+        }
+
+        AppLogger.Info($"高权限采集代理启动 (PID={Environment.ProcessId}, ParentUiPid={parentPid?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "none"}, Admin={ProcessElevationHelper.IsCurrentProcessElevated()})");
+
+        using var cts = new CancellationTokenSource();
+        using var monitor = new HardwareMonitorService();
+        monitor.Initialize();
+
+        if (parentPid.HasValue)
+        {
+            StartParentWatcher(parentPid.Value, cts);
+        }
+
+        try
+        {
+            RunServerLoopAsync(monitor, cts).GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            // 正常退出
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("采集代理主循环异常退出", ex);
+        }
+
+        AppLogger.Info("高权限采集代理已退出");
+        return 0;
+    }
+
+    private static void StartParentWatcher(int parentPid, CancellationTokenSource cts)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var parent = Process.GetProcessById(parentPid);
+                await parent.WaitForExitAsync(cts.Token);
+                AppLogger.Info($"检测到 UI 进程 (PID={parentPid}) 已退出，采集代理随之退出");
+                cts.Cancel();
+            }
+            catch (ArgumentException)
+            {
+                // 父进程在绑定前已退出
+                cts.Cancel();
+            }
+            catch (OperationCanceledException)
+            {
+                // 正常取消
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("监听父 UI 进程退出异常", ex);
+            }
+        });
+    }
+
+    private static async Task RunServerLoopAsync(HardwareMonitorService monitor, CancellationTokenSource cts)
+    {
+        var ct = cts.Token;
+        int intervalMs = 1000;
+        bool detailOpen = false;
+        using var wakeup = new SemaphoreSlim(0, 1);
+
+        while (!ct.IsCancellationRequested)
+        {
+            using var server = SensorPipeProtocol.CreateSecuredServerStream();
+            await server.WaitForConnectionAsync(ct);
+
+            using var writeLock = new SemaphoreSlim(1, 1);
+            using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+            using var writer = new StreamWriter(server, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+
+            async Task SendAsync(SensorPipeMessage msg, CancellationToken sendCt)
+            {
+                string json = SensorPipeProtocol.SerializeMessage(msg);
+                await writeLock.WaitAsync(sendCt);
+                try
+                {
+                    if (server.IsConnected)
+                    {
+                        await writer.WriteLineAsync(json.AsMemory(), sendCt);
+                    }
+                }
+                finally
+                {
+                    writeLock.Release();
+                }
+            }
+
+            // 连上瞬间立即回传开机自启状态与管理员标识
+            await SendAsync(new SensorPipeMessage(
+                Type: "hello",
+                StartupEnabled: StartupManager.IsEnabled(),
+                IsElevatedAgent: ProcessElevationHelper.IsCurrentProcessElevated()), ct);
+
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var sessionCt = sessionCts.Token;
+
+            // 命令读取任务
+            var readTask = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!sessionCt.IsCancellationRequested && server.IsConnected)
+                    {
+                        string? line = await reader.ReadLineAsync(sessionCt);
+                        if (line is null) break;
+
+                        var cmd = SensorPipeProtocol.DeserializeCommand(line);
+                        if (cmd is null) continue;
+
+                        switch (cmd.Cmd)
+                        {
+                            case "config":
+                                if (cmd.IntervalMs is >= 500 and <= 10000)
+                                {
+                                    Volatile.Write(ref intervalMs, cmd.IntervalMs.Value);
+                                    if (wakeup.CurrentCount == 0) wakeup.Release();
+                                }
+                                break;
+
+                            case "detail":
+                                Volatile.Write(ref detailOpen, cmd.DetailOpen == true);
+                                break;
+
+                            case "adhoc":
+                                var adhocSnap = monitor.Collect(includeDetails: true, isAdHocRefresh: true);
+                                await SendAsync(new SensorPipeMessage("snapshot", Snapshot: adhocSnap), sessionCt);
+                                break;
+
+                            case "diag":
+                                string diag = monitor.GetDiagnosticSummary();
+                                await SendAsync(new SensorPipeMessage("diag", DiagnosticSummary: diag), sessionCt);
+                                break;
+
+                            case "startup":
+                                bool target = cmd.StartupEnable == true;
+                                bool ok = StartupManager.SetEnabled(target, out string err);
+                                await SendAsync(new SensorPipeMessage(
+                                    Type: "startup_result",
+                                    StartupEnabled: ok ? target : StartupManager.IsEnabled(),
+                                    StartupOk: ok,
+                                    StartupError: err), sessionCt);
+                                break;
+
+                            case "shutdown":
+                                AppLogger.Info("采集代理收到 UI 退出指令，准备清理释放");
+                                cts.Cancel();
+                                return;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常断开
+                }
+                catch (IOException)
+                {
+                    // 管道对端关闭
+                }
+                finally
+                {
+                    sessionCts.Cancel();
+                }
+            }, sessionCt);
+
+            // 主采样推送循环
+            try
+            {
+                while (!sessionCt.IsCancellationRequested && server.IsConnected)
+                {
+                    bool needDetails = Volatile.Read(ref detailOpen);
+                    var snap = monitor.Collect(includeDetails: needDetails, isAdHocRefresh: false);
+                    await SendAsync(new SensorPipeMessage("snapshot", Snapshot: snap), sessionCt);
+
+                    int waitMs = Volatile.Read(ref intervalMs);
+                    _ = await wakeup.WaitAsync(waitMs, sessionCt);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // 会话结束
+            }
+            catch (IOException)
+            {
+                // 管道断开，回到外层等待重连（若父 UI 已死则 watcher 会触发 cts.Cancel）
+            }
+
+            sessionCts.Cancel();
+            try { await readTask; } catch { }
+        }
+    }
+}

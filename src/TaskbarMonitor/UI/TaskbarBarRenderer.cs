@@ -1,20 +1,23 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
-using System.Windows.Input;
-using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
-using System.Windows.Threading;
 using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Models;
-using TaskbarMonitor.Taskbar;
 
 namespace TaskbarMonitor.UI;
 
-public partial class OverlayBarWindow : Window
+/// <summary>
+/// 常驻条离屏光栅化渲染器：
+/// 复用 4 套冻结主题色板与 3 套等宽版式（标准仪表槽、醒目大字、极简窄栏），
+/// 仅在数值、画刷、布局或 DPI 实际变化时通过 WPF RenderTargetBitmap (Pbgra32) 光栅化一帧，
+/// 输出 32 位预乘 BGRA 像素供纯 Win32 任务栏子窗 UpdateLayeredWindow 零闪烁呈现。
+/// </summary>
+internal sealed class TaskbarBarRenderer
 {
-    private const int WM_LBUTTONUP = 0x0202;
+    private const double BarHeightDip = 38.0;
 
     // 样式 1（Standard 标准仪表槽）：计算 118、内存 122、网速 68 DIP
     private const double StdComputeWidthDip = 118.0;
@@ -28,55 +31,41 @@ public partial class OverlayBarWindow : Window
     private const double HighMemoryWidthDip = 106.0;
     private const double HighNetworkWidthDip = 74.0;
 
-    // 样式 3（Compact 极简窄栏）：总宽压缩近半，适配系统托盘左侧与高缩放笔记本（72 DIP 保证 UHD770 徽标完整不截断）
+    // 样式 3（Compact 极简窄栏）：总宽压缩近半，72 DIP 保证 UHD770 徽标完整不截断
     private const double CompactComputeWidthDip = 72.0;
     private const double CompactMemoryWidthDip = 68.0;
     private const double CompactNetworkWidthDip = 62.0;
 
+    private static readonly FontFamily UiFont = new("Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI");
+
     private readonly AppConfig _config;
-    private readonly Action<NativeMethods.POINT> _showContextMenu;
-    private readonly Action _onTaskbarRecreated;
-    private readonly Action _onToggleDetailPopover;
-    private readonly Func<IntPtr> _getPopoverHwnd;
-
-    private IntPtr _hwnd;
-    private HwndSource? _hwndSource;
-    private uint _taskbarCreatedMsgId;
-    private TaskbarTracker.MonitorTaskbarInfo? _currentTaskbar;
-    private bool? _lastLightTheme;
-    private TaskbarColorTheme? _lastColorTheme;
-    private int _lastAppliedXPx = int.MinValue;
-    private int _lastAppliedYPx = int.MinValue;
-    private bool _zOrderGuardPaused;
-    private int _zOrderBurstRemaining;
-    private int _snapshotGeometrySyncCounter;
-    private bool _isDraggingUnlocked;
-    private bool _hasDraggedUnlocked;
-    private NativeMethods.POINT _dragStartCursorPx;
-    private double _dragStartOffsetDip;
-
-    private readonly DispatcherTimer _zOrderBurstTimer;
-    private readonly DispatcherTimer _zOrderWatchdogTimer;
-    private HardwareSnapshot? _latestSnapshot;
+    private readonly Border _dockBorder;
+    private readonly Border _topAccentStrip;
+    private readonly StackPanel _devicesPanel;
 
     private readonly Dictionary<string, ComputeSlotView> _computeViews = new(StringComparer.OrdinalIgnoreCase);
     private MemorySlotView? _memoryView;
     private NetworkSlotView? _networkView;
     private readonly List<Rectangle> _separators = [];
 
-    // 零分配布局签名缓存：避免每秒采样通过 LINQ + string.Join 构造临时签名串
     private bool _hasBuiltLayout;
     private TaskbarBarStyle _lastLayoutStyle;
     private bool _lastLayoutShowRam;
     private bool _lastLayoutShowNet;
     private readonly List<(string Id, string ShortName)> _lastLayoutDevices = [];
 
-    private static readonly FontFamily UiFont = new("Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI");
+    private bool? _lastLightTheme;
+    private TaskbarColorTheme? _lastColorTheme;
     private BarThemePalette _palette = BarThemePalette.SolidBadgeLight;
 
-    /// <summary>
-    /// 三套样式共用同一套槽位视图绑定：不同样式仅在构造时决定布局与可选组件，刷新逻辑保持单一真相源
-    /// </summary>
+    // 复用离屏位图与像素缓冲，稳态刷新零大对象堆分配
+    private RenderTargetBitmap? _rtb;
+    private byte[] _pixelBuffer = [];
+    private int _rtbWidthPx;
+    private int _rtbHeightPx;
+    private uint _lastDpi;
+    private bool _isDirty = true;
+
     private sealed class ComputeSlotView
     {
         public Border? BadgeBorder { get; init; }
@@ -125,324 +114,135 @@ public partial class OverlayBarWindow : Window
         public bool IncludeSpaceBeforeUnit { get; init; } = true;
     }
 
-    public IntPtr WindowHandle => _hwnd;
-    internal TaskbarTracker.MonitorTaskbarInfo? CurrentTaskbar => _currentTaskbar;
-
-    internal OverlayBarWindow(
-        AppConfig config,
-        Action<NativeMethods.POINT> showContextMenu,
-        Action onTaskbarRecreated,
-        Action onToggleDetailPopover,
-        Func<IntPtr> getPopoverHwnd)
+    public TaskbarBarRenderer(AppConfig config)
     {
         _config = config;
-        _showContextMenu = showContextMenu;
-        _onTaskbarRecreated = onTaskbarRecreated;
-        _onToggleDetailPopover = onToggleDetailPopover;
-        _getPopoverHwnd = getPopoverHwnd;
-        InitializeComponent();
 
-        // 事件触发后的 6 帧短脉冲补校（20ms 步进，覆盖 120ms 动画期）：每次仅做微秒级 IsWindowAbove 校验
-        _zOrderBurstTimer = new DispatcherTimer(DispatcherPriority.Normal)
+        _topAccentStrip = new Border
         {
-            Interval = TimeSpan.FromMilliseconds(20)
-        };
-        _zOrderBurstTimer.Tick += (_, _) =>
-        {
-            EnsureZOrderNow();
-            if (--_zOrderBurstRemaining <= 0)
-            {
-                _zOrderBurstTimer.Stop();
-            }
+            Height = 2,
+            Margin = new Thickness(3, 0, 3, 0),
+            CornerRadius = new CornerRadius(1),
+            VerticalAlignment = VerticalAlignment.Top,
+            Visibility = Visibility.Collapsed
         };
 
-        // 200ms 极轻量巡检兜底：覆盖 Windows 不发 WinEvent 的静默任务栏重排，未压住时零 SetWindowPos 开销
-        _zOrderWatchdogTimer = new DispatcherTimer(DispatcherPriority.Background)
+        _devicesPanel = new StackPanel
         {
-            Interval = TimeSpan.FromMilliseconds(200)
+            Margin = new Thickness(7, 2, 7, 2),
+            Orientation = Orientation.Horizontal,
+            VerticalAlignment = VerticalAlignment.Center
         };
-        _zOrderWatchdogTimer.Tick += (_, _) => EnsureZOrderNow();
 
-        SourceInitialized += OnSourceInitialized;
-        SizeChanged += (_, _) =>
+        var rootGrid = new Grid();
+        rootGrid.Children.Add(_topAccentStrip);
+        rootGrid.Children.Add(_devicesPanel);
+
+        _dockBorder = new Border
         {
-            if (_currentTaskbar is not null && Visibility == Visibility.Visible)
-            {
-                ApplyTaskbarGeometry(_currentTaskbar);
-            }
+            Height = BarHeightDip,
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            SnapsToDevicePixels = true,
+            UseLayoutRounding = true,
+            Child = rootGrid
         };
-        Closed += OnWindowClosed;
-        Loaded += (_, _) =>
-        {
-            RefreshThemeAndPosition();
-            RenderPlaceholder();
-            _zOrderWatchdogTimer.Start();
-        };
+        TextOptions.SetTextFormattingMode(_dockBorder, TextFormattingMode.Display);
+        TextOptions.SetTextRenderingMode(_dockBorder, TextRenderingMode.Grayscale);
     }
 
-    private void OnSourceInitialized(object? sender, EventArgs e)
+    /// <summary>
+    /// 更新快照并按需光栅化；若帧像素未发生实质变化且未强制刷新，返回 false 供宿主跳过 UpdateLayeredWindow
+    /// </summary>
+    public bool TryRenderFrame(
+        HardwareSnapshot? snapshot,
+        bool isSystemLightTheme,
+        uint dpi,
+        bool forceRender,
+        out byte[] pixels,
+        out int widthPx,
+        out int heightPx)
     {
-        _hwnd = new WindowInteropHelper(this).Handle;
-        TaskbarTracker.ApplyOverlayWindowStyles(_hwnd);
-
-        _taskbarCreatedMsgId = NativeMethods.RegisterWindowMessage("TaskbarCreated");
-        _hwndSource = HwndSource.FromHwnd(_hwnd);
-        _hwndSource?.AddHook(WndProc);
-
-        RefreshThemeAndPosition();
-    }
-
-    private void OnWindowClosed(object? sender, EventArgs e)
-    {
-        _zOrderBurstTimer.Stop();
-        _zOrderWatchdogTimer.Stop();
-        _hwndSource?.RemoveHook(WndProc);
-        _hwndSource = null;
-    }
-
-    private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
-    {
-        if (_taskbarCreatedMsgId != 0 && (uint)msg == _taskbarCreatedMsgId)
+        if (isSystemLightTheme != _lastLightTheme || _config.ColorTheme != _lastColorTheme)
         {
-            Dispatcher.BeginInvoke(() =>
-            {
-                _lastAppliedXPx = int.MinValue;
-                _lastAppliedYPx = int.MinValue;
-                _onTaskbarRecreated();
-                RefreshThemeAndPosition();
-            });
-            return IntPtr.Zero;
-        }
-
-        if (msg == WM_LBUTTONUP && _config.LockPosition)
-        {
-            handled = true;
-            Dispatcher.BeginInvoke(_onToggleDetailPopover, DispatcherPriority.Input);
-            return IntPtr.Zero;
-        }
-
-        return IntPtr.Zero;
-    }
-
-    public void SetZOrderGuardPaused(bool paused)
-    {
-        _zOrderGuardPaused = paused;
-        if (paused)
-        {
-            _zOrderBurstTimer.Stop();
-            _zOrderBurstRemaining = 0;
-        }
-    }
-
-    public void HandleTaskbarZOrderSignalImmediate()
-    {
-        if (_zOrderGuardPaused) return;
-        EnsureZOrderNow();
-        _zOrderBurstRemaining = 6;
-        if (!_zOrderBurstTimer.IsEnabled)
-        {
-            _zOrderBurstTimer.Start();
-        }
-    }
-
-    private void EnsureZOrderNow()
-    {
-        if (_zOrderGuardPaused || _hwnd == IntPtr.Zero || Visibility != Visibility.Visible) return;
-        _currentTaskbar ??= TaskbarTracker.GetTargetTaskbar(_config.TargetMonitorDeviceName);
-        if (_currentTaskbar is not null)
-        {
-            TaskbarTracker.EnsureAboveTaskbar(_hwnd, _currentTaskbar.TaskbarHandle);
-        }
-    }
-
-    public void ForceRevealAndReset()
-    {
-        _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
-        _config.Save();
-        _lastAppliedXPx = int.MinValue;
-        _lastAppliedYPx = int.MinValue;
-        Visibility = Visibility.Visible;
-        RefreshThemeAndPosition();
-        EnsureZOrderNow();
-    }
-
-    internal NativeMethods.RECT GetBoundsPx()
-    {
-        if (_hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var r))
-        {
-            return r;
-        }
-        return default;
-    }
-
-    public void UpdateSnapshot(HardwareSnapshot snapshot)
-    {
-        _latestSnapshot = snapshot;
-        RenderSnapshot(snapshot);
-
-        // 热路径优化：每秒采样不再重复读注册表和跨进程调 SHAppBarMessage；
-        // 仅在尚未定位、靠右/自动隐藏低频（每 10 拍）校齐托盘宽时全量刷新，其余每拍只做纯内存级全屏可见性检查
-        if (_currentTaskbar is null)
-        {
-            RefreshThemeAndPosition();
-            return;
-        }
-
-        bool periodicTrayCheck = (++_snapshotGeometrySyncCounter % 10 == 0) &&
-                                 (_config.DockAlignment == TaskbarDockAlignment.Right || _currentTaskbar.IsAutoHideCollapsed);
-        if (periodicTrayCheck)
-        {
-            RefreshThemeAndPosition();
-        }
-        else
-        {
-            SyncFullscreenVisibilityFast();
-        }
-    }
-
-    private void SyncFullscreenVisibilityFast()
-    {
-        if (_currentTaskbar is null) return;
-
-        bool shouldHide = _currentTaskbar.IsAutoHideCollapsed ||
-                          (_config.HideOnFullscreen && TaskbarTracker.IsFullscreenAppActiveOnMonitor(_currentTaskbar, _hwnd, _getPopoverHwnd()));
-
-        if (shouldHide)
-        {
-            if (Visibility == Visibility.Visible)
-            {
-                Visibility = Visibility.Collapsed;
-                _lastAppliedXPx = int.MinValue;
-                _lastAppliedYPx = int.MinValue;
-            }
-            return;
-        }
-
-        if (Visibility != Visibility.Visible)
-        {
-            Visibility = Visibility.Visible;
-            _lastAppliedXPx = int.MinValue;
-            _lastAppliedYPx = int.MinValue;
-            ApplyTaskbarGeometry(_currentTaskbar);
-        }
-
-        if (!_zOrderGuardPaused && _hwnd != IntPtr.Zero)
-        {
-            TaskbarTracker.EnsureAboveTaskbar(_hwnd, _currentTaskbar.TaskbarHandle);
-        }
-    }
-
-    public void RefreshThemeAndPosition()
-    {
-        bool light = TaskbarTracker.IsSystemTaskbarLightTheme();
-        if (light != _lastLightTheme || _config.ColorTheme != _lastColorTheme)
-        {
-            _lastLightTheme = light;
+            _lastLightTheme = isSystemLightTheme;
             _lastColorTheme = _config.ColorTheme;
-            _palette = BarThemePalette.Resolve(_config.ColorTheme, light);
+            _palette = BarThemePalette.Resolve(_config.ColorTheme, isSystemLightTheme);
             ApplyThemeChrome();
-        }
-        else if (DockBorder.Background is null)
-        {
-            ApplyThemeChrome();
+            _isDirty = true;
         }
 
-        _currentTaskbar = TaskbarTracker.GetTargetTaskbar(_config.TargetMonitorDeviceName);
-        if (_currentTaskbar is null)
+        if (snapshot is null)
         {
-            if (Visibility == Visibility.Visible)
-            {
-                Visibility = Visibility.Collapsed;
-                _lastAppliedXPx = int.MinValue;
-                _lastAppliedYPx = int.MinValue;
-            }
-            return;
-        }
-
-        bool shouldHide = _currentTaskbar.IsAutoHideCollapsed ||
-                          (_config.HideOnFullscreen && TaskbarTracker.IsFullscreenAppActiveOnMonitor(_currentTaskbar, _hwnd, _getPopoverHwnd()));
-
-        if (shouldHide)
-        {
-            if (Visibility == Visibility.Visible)
-            {
-                Visibility = Visibility.Collapsed;
-                _lastAppliedXPx = int.MinValue;
-                _lastAppliedYPx = int.MinValue;
-            }
-            return;
-        }
-
-        if (Visibility != Visibility.Visible)
-        {
-            Visibility = Visibility.Visible;
-            _lastAppliedXPx = int.MinValue;
-            _lastAppliedYPx = int.MinValue;
-        }
-
-        ApplyTaskbarGeometry(_currentTaskbar);
-
-        if (!_zOrderGuardPaused && _hwnd != IntPtr.Zero)
-        {
-            TaskbarTracker.EnsureAboveTaskbar(_hwnd, _currentTaskbar.TaskbarHandle);
-        }
-    }
-
-    private void ApplyTaskbarGeometry(TaskbarTracker.MonitorTaskbarInfo tb)
-    {
-        double targetHeightDip = Math.Clamp(tb.TaskbarRectPx.Height / tb.Scale, 36.0, 64.0);
-        if (Math.Abs(Height - targetHeightDip) > 0.5)
-        {
-            Height = targetHeightDip;
-        }
-
-        if (_hwnd == IntPtr.Zero) return;
-
-        int selfWidthPx = (int)Math.Round(ActualWidth * tb.Scale);
-        if (selfWidthPx <= 0 && NativeMethods.GetWindowRect(_hwnd, out var selfRect))
-        {
-            selfWidthPx = selfRect.Width;
-        }
-
-        int offsetPx = (int)Math.Round(_config.HorizontalOffsetDip * tb.Scale);
-        int xPx;
-
-        if (_config.DockAlignment == TaskbarDockAlignment.Right)
-        {
-            int rightAnchorPx = tb.TrayAreaLeftPx ?? (tb.TaskbarRectPx.Right - (int)Math.Round(84 * tb.Scale));
-            xPx = rightAnchorPx - selfWidthPx - offsetPx;
+            RenderPlaceholder();
         }
         else
         {
-            xPx = tb.TaskbarRectPx.Left + offsetPx;
+            RenderSnapshot(snapshot);
         }
 
-        int maxX = Math.Max(tb.TaskbarRectPx.Left, tb.TaskbarRectPx.Right - Math.Max(80, selfWidthPx));
-        xPx = Math.Clamp(xPx, tb.TaskbarRectPx.Left, maxX);
-        int yPx = tb.TaskbarRectPx.Top;
+        if (dpi != _lastDpi)
+        {
+            _lastDpi = dpi;
+            _isDirty = true;
+        }
 
-        // 坐标未发生变化时跳过 SetWindowPos，避免每秒采样与切窗回调触发冗余窗口重绘
-        if (xPx == _lastAppliedXPx && yPx == _lastAppliedYPx) return;
+        if (!forceRender && !_isDirty && _rtbWidthPx > 0 && _rtbHeightPx > 0)
+        {
+            pixels = _pixelBuffer;
+            widthPx = _rtbWidthPx;
+            heightPx = _rtbHeightPx;
+            return false;
+        }
 
-        _lastAppliedXPx = xPx;
-        _lastAppliedYPx = yPx;
-        NativeMethods.SetWindowPos(
-            _hwnd,
-            IntPtr.Zero,
-            xPx,
-            yPx,
-            0,
-            0,
-            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOCOPYBITS);
+        double scale = Math.Max(1.0, dpi / 96.0);
+        _dockBorder.Measure(new Size(double.PositiveInfinity, BarHeightDip));
+        double widthDip = Math.Ceiling(_dockBorder.DesiredSize.Width);
+        _dockBorder.Arrange(new Rect(0, 0, widthDip, BarHeightDip));
+        _dockBorder.UpdateLayout();
+
+        widthPx = Math.Max(32, (int)Math.Round(widthDip * scale));
+        heightPx = Math.Max(24, (int)Math.Round(BarHeightDip * scale));
+
+        if (_rtb is null || _rtbWidthPx != widthPx || _rtbHeightPx != heightPx || Math.Abs(_rtb.DpiX - dpi) > 0.1)
+        {
+            _rtb = new RenderTargetBitmap(widthPx, heightPx, dpi, dpi, PixelFormats.Pbgra32);
+            _rtbWidthPx = widthPx;
+            _rtbHeightPx = heightPx;
+            _pixelBuffer = new byte[widthPx * heightPx * 4];
+        }
+        else
+        {
+            _rtb.Clear();
+        }
+
+        _rtb.Render(_dockBorder);
+        _rtb.CopyPixels(_pixelBuffer, widthPx * 4, 0);
+        _isDirty = false;
+
+        pixels = _pixelBuffer;
+        return true;
     }
 
-    public void RerenderCurrent()
+    private void ApplyThemeChrome()
     {
-        if (_latestSnapshot is not null)
+        _dockBorder.Background = _palette.DockBackground;
+        _dockBorder.BorderBrush = _palette.DockBorderBrush;
+
+        if (_palette.TopAccentBrush is not null)
         {
-            RenderSnapshot(_latestSnapshot);
+            _topAccentStrip.Background = _palette.TopAccentBrush;
+            _topAccentStrip.Visibility = Visibility.Visible;
         }
-        RefreshThemeAndPosition();
+        else
+        {
+            _topAccentStrip.Visibility = Visibility.Collapsed;
+        }
+
+        foreach (var sep in _separators)
+        {
+            sep.Fill = _palette.SeparatorBrush;
+        }
     }
 
     private void RenderPlaceholder()
@@ -529,6 +329,7 @@ public partial class OverlayBarWindow : Window
         if (MatchesCurrentLayout(style, computeDevices, showRam, showNet)) return;
 
         _hasBuiltLayout = true;
+        _isDirty = true;
         _lastLayoutStyle = style;
         _lastLayoutShowRam = showRam;
         _lastLayoutShowNet = showNet;
@@ -542,9 +343,9 @@ public partial class OverlayBarWindow : Window
         _memoryView = null;
         _networkView = null;
         _separators.Clear();
-        DevicesPanel.Children.Clear();
+        _devicesPanel.Children.Clear();
 
-        DevicesPanel.Margin = style == TaskbarBarStyle.Compact
+        _devicesPanel.Margin = style == TaskbarBarStyle.Compact
             ? new Thickness(6, 2, 6, 2)
             : new Thickness(7, 2, 7, 2);
 
@@ -566,7 +367,7 @@ public partial class OverlayBarWindow : Window
                 Fill = _palette.SeparatorBrush
             };
             _separators.Add(sep);
-            DevicesPanel.Children.Add(sep);
+            _devicesPanel.Children.Add(sep);
         }
 
         var cpu = computeDevices.FirstOrDefault(d => !d.IsGpu);
@@ -575,7 +376,7 @@ public partial class OverlayBarWindow : Window
             AddSeparatorIfNeeded();
             var (panel, view) = BuildComputeSlot(style);
             _computeViews[cpu.Id] = view;
-            DevicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(panel);
         }
 
         if (showRam)
@@ -583,7 +384,7 @@ public partial class OverlayBarWindow : Window
             AddSeparatorIfNeeded();
             var (panel, view) = BuildMemorySlot(style);
             _memoryView = view;
-            DevicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(panel);
         }
 
         foreach (var gpu in computeDevices.Where(d => d.IsGpu))
@@ -591,7 +392,7 @@ public partial class OverlayBarWindow : Window
             AddSeparatorIfNeeded();
             var (panel, view) = BuildComputeSlot(style);
             _computeViews[gpu.Id] = view;
-            DevicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(panel);
         }
 
         if (showNet)
@@ -599,7 +400,7 @@ public partial class OverlayBarWindow : Window
             AddSeparatorIfNeeded();
             var (panel, view) = BuildNetworkSlot(style);
             _networkView = view;
-            DevicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(panel);
         }
     }
 
@@ -811,7 +612,6 @@ public partial class OverlayBarWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // 第一行：品牌实心短标 (44) + 大温度 (28) = 72 DIP
         var topRow = new Grid { Height = 16 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
@@ -842,7 +642,6 @@ public partial class OverlayBarWindow : Window
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(tempBlock);
 
-        // 第二行：功耗 (42) + 占用率 (30) = 72 DIP
         var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
@@ -1141,9 +940,6 @@ public partial class OverlayBarWindow : Window
         });
     }
 
-    /// <summary>
-    /// 网速槽上下行统一采用完全一致的字号与字重，仅靠翠绿 ↓ 与暖橙 ↑ 区分方向
-    /// </summary>
     private static (FrameworkElement Panel, NetworkSlotView View) BuildNetworkSlot(TaskbarBarStyle style)
     {
         double width = style switch
@@ -1262,64 +1058,72 @@ public partial class OverlayBarWindow : Window
         return (block, prefixRun, valueRun, unitRun);
     }
 
-    // 脏值对比写入助手：画刷均为静态冻结单例，O(1) 引用比较命中时跳过 WPF 依赖属性失效与字形重排
-    private static void SetRun(Run run, string text, Brush foreground)
+    private void SetRun(Run run, string text, Brush foreground)
     {
         if (!string.Equals(run.Text, text, StringComparison.Ordinal))
         {
             run.Text = text;
+            _isDirty = true;
         }
         if (!ReferenceEquals(run.Foreground, foreground))
         {
             run.Foreground = foreground;
+            _isDirty = true;
         }
     }
 
-    private static void SetRunForeground(Run run, Brush foreground)
+    private void SetRunForeground(Run run, Brush foreground)
     {
         if (!ReferenceEquals(run.Foreground, foreground))
         {
             run.Foreground = foreground;
+            _isDirty = true;
         }
     }
 
-    private static void SetTextBlock(TextBlock block, string text, Brush foreground)
+    private void SetTextBlock(TextBlock block, string text, Brush foreground)
     {
         if (!string.Equals(block.Text, text, StringComparison.Ordinal))
         {
             block.Text = text;
+            _isDirty = true;
         }
         if (!ReferenceEquals(block.Foreground, foreground))
         {
             block.Foreground = foreground;
+            _isDirty = true;
         }
     }
 
-    private static void SetTextBlockForeground(TextBlock block, Brush foreground)
+    private void SetTextBlockForeground(TextBlock block, Brush foreground)
     {
         if (!ReferenceEquals(block.Foreground, foreground))
         {
             block.Foreground = foreground;
+            _isDirty = true;
         }
     }
 
-    private static void SetBorderBackground(Border? border, Brush background)
+    private void SetBorderBackground(Border? border, Brush background)
     {
         if (border is not null && !ReferenceEquals(border.Background, background))
         {
             border.Background = background;
+            _isDirty = true;
         }
     }
 
-    private static void SetBar(Border border, double width, Brush background)
+    private void SetBar(Border border, double width, Brush background)
     {
         if (Math.Abs(border.Width - width) > 0.1)
         {
             border.Width = width;
+            _isDirty = true;
         }
         if (!ReferenceEquals(border.Background, background))
         {
             border.Background = background;
+            _isDirty = true;
         }
     }
 
@@ -1336,10 +1140,12 @@ public partial class OverlayBarWindow : Window
             if (Math.Abs(view.TempValueRun.FontSize - view.SleepTempFontSize) > 0.1)
             {
                 view.TempValueRun.FontSize = view.SleepTempFontSize;
+                _isDirty = true;
             }
             if (view.TempValueRun.FontWeight != FontWeights.Medium)
             {
                 view.TempValueRun.FontWeight = FontWeights.Medium;
+                _isDirty = true;
             }
             SetRun(view.TempValueRun, "休眠", _palette.MutedText);
             SetRun(view.TempUnitRun, string.Empty, _palette.UnitText);
@@ -1376,10 +1182,12 @@ public partial class OverlayBarWindow : Window
         if (Math.Abs(view.TempValueRun.FontSize - view.ActiveTempFontSize) > 0.1)
         {
             view.TempValueRun.FontSize = view.ActiveTempFontSize;
+            _isDirty = true;
         }
         if (view.TempValueRun.FontWeight != FontWeights.Bold)
         {
             view.TempValueRun.FontWeight = FontWeights.Bold;
+            _isDirty = true;
         }
         Brush tempBrush = m.TemperatureC.HasValue
             ? alert switch
@@ -1466,88 +1274,11 @@ public partial class OverlayBarWindow : Window
         SetRun(view.DownValueRun, downVal, downValBrush);
         SetRun(view.DownUnitRun, sp + downUnit, _palette.UnitText);
 
-        // 上传与下载使用相同的活跃主色/语义色与字号权重，视觉完全对称
         SetTextBlockForeground(view.UpArrow, upActive ? _palette.NetUpAccent : _palette.MutedText);
         Brush upValBrush = upActive
             ? (_palette.ColoredNetNumbers ? _palette.NetUpAccent : _palette.PrimaryText)
             : _palette.MutedText;
         SetRun(view.UpValueRun, upVal, upValBrush);
         SetRun(view.UpUnitRun, sp + upUnit, _palette.UnitText);
-    }
-
-    private void ApplyThemeChrome()
-    {
-        DockBorder.Background = _palette.DockBackground;
-        DockBorder.BorderBrush = _palette.DockBorderBrush;
-
-        if (_palette.TopAccentBrush is not null)
-        {
-            TopAccentStrip.Background = _palette.TopAccentBrush;
-            TopAccentStrip.Visibility = Visibility.Visible;
-        }
-        else
-        {
-            TopAccentStrip.Visibility = Visibility.Collapsed;
-        }
-
-        foreach (var sep in _separators)
-        {
-            sep.Fill = _palette.SeparatorBrush;
-        }
-
-        if (_latestSnapshot is not null)
-        {
-            RenderSnapshot(_latestSnapshot);
-        }
-    }
-
-    private void DockBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
-    {
-        if (_config.LockPosition || _currentTaskbar is null) return;
-
-        _isDraggingUnlocked = true;
-        _hasDraggedUnlocked = false;
-        _dragStartCursorPx = NativeMethods.GetCursorScreenPosition();
-        _dragStartOffsetDip = _config.HorizontalOffsetDip;
-        DockBorder.CaptureMouse();
-    }
-
-    private void DockBorder_MouseMove(object sender, MouseEventArgs e)
-    {
-        if (!_isDraggingUnlocked || _currentTaskbar is null) return;
-
-        var nowPx = NativeMethods.GetCursorScreenPosition();
-        int dxPx = nowPx.X - _dragStartCursorPx.X;
-        if (!_hasDraggedUnlocked && Math.Abs(dxPx) < 5) return;
-
-        _hasDraggedUnlocked = true;
-        double deltaDip = dxPx / _currentTaskbar.Scale;
-        double signedDelta = _config.DockAlignment == TaskbarDockAlignment.Right ? -deltaDip : deltaDip;
-        double maxOffsetDip = Math.Max(0, (_currentTaskbar.TaskbarRectPx.Width / _currentTaskbar.Scale) - ActualWidth);
-        _config.HorizontalOffsetDip = Math.Clamp(Math.Round(_dragStartOffsetDip + signedDelta), 0, maxOffsetDip);
-        ApplyTaskbarGeometry(_currentTaskbar);
-    }
-
-    private void DockBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
-    {
-        if (!_isDraggingUnlocked) return;
-        _isDraggingUnlocked = false;
-        DockBorder.ReleaseMouseCapture();
-
-        if (_hasDraggedUnlocked)
-        {
-            _hasDraggedUnlocked = false;
-            _config.Save();
-        }
-        else
-        {
-            _onToggleDetailPopover();
-        }
-    }
-
-    private void DockBorder_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
-    {
-        e.Handled = true;
-        _showContextMenu(NativeMethods.GetCursorScreenPosition());
     }
 }

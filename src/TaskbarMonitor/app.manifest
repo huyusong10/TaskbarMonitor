@@ -4,8 +4,8 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <!-- 读取 CPU MSR 温度和封装功耗需要管理员权限；开机自启通过计划任务静默提权避免弹窗 -->
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <!-- 方案 C 双进程架构：UI 默认以普通权限启动以与 explorer.exe 同权嵌入任务栏；高权限采集按需派生无头采集子进程 -->
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>
@@ -17,7 +17,6 @@
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <!-- 已移除 UseWindowsForms，由清单统一声明 PerMonitorV2 感知多屏异构缩放 -->
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>

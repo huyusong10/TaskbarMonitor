@@ -17,12 +17,13 @@
 | 物理网卡网速采集与过滤驱动防翻倍 | [NetworkSensorProvider.cs](../../src/TaskbarMonitor/Sensors/NetworkSensorProvider.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
 | 笔记本电池电量、续航与充放电功率 | [BatterySensorProvider.cs](../../src/TaskbarMonitor/Sensors/BatterySensorProvider.cs) |
 | 统一采样周期调度、历史缓冲与诊断摘要 | [HardwareMonitorService.cs](../../src/TaskbarMonitor/Sensors/HardwareMonitorService.cs) |
-| 多屏任务栏追踪、托盘左缘锚定、全屏避让与 Z-order 钩子 | [TaskbarTracker.cs](../../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs)、[NativeMethods.cs](../../src/TaskbarMonitor/Taskbar/NativeMethods.cs) |
+| 双进程权限隔离（降权拉起、提权代理、SDDL）与命名管道通信 | [Program.cs](../../src/TaskbarMonitor/Program.cs)、[ProcessElevationHelper.cs](../../src/TaskbarMonitor/Ipc/ProcessElevationHelper.cs)、[SensorPipeProtocol.cs](../../src/TaskbarMonitor/Ipc/SensorPipeProtocol.cs)、[SensorAgentHost.cs](../../src/TaskbarMonitor/Ipc/SensorAgentHost.cs)、[SensorPipeClient.cs](../../src/TaskbarMonitor/Ipc/SensorPipeClient.cs) |
+| 纯 Win32 任务栏分层子窗嵌入、多屏追踪与托盘左缘锚定 | [TaskbarChildHost.cs](../../src/TaskbarMonitor/Taskbar/TaskbarChildHost.cs)、[TaskbarTracker.cs](../../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs)、[NativeMethods.cs](../../src/TaskbarMonitor/Taskbar/NativeMethods.cs) |
 | Windows 11 原生右键菜单与主题同步 | [NativeContextMenu.cs](../../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs) |
 | 计划任务静默提权开机自启 | [StartupManager.cs](../../src/TaskbarMonitor/Taskbar/StartupManager.cs) |
 | 常驻条 4 套配色主题冻结色板与详情极性映射 | [BarThemePalette.cs](../../src/TaskbarMonitor/UI/BarThemePalette.cs)、[SensorAndThemeContractTests.cs](../../tests/TaskbarMonitor.Tests/SensorAndThemeContractTests.cs) |
-| 常驻条固定槽宽、脏值刷新、拖拽与点击联动 | [OverlayBarWindow.xaml](../../src/TaskbarMonitor/UI/OverlayBarWindow.xaml)、[OverlayBarWindow.xaml.cs](../../src/TaskbarMonitor/UI/OverlayBarWindow.xaml.cs) |
-| 点击展开详情面板与 60 秒走势图 | [DetailPopoverWindow.xaml](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml)、[DetailPopoverWindow.xaml.cs](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml.cs) |
+| 常驻条三套版式离屏光栅化与脏值对比刷新 | [TaskbarBarRenderer.cs](../../src/TaskbarMonitor/UI/TaskbarBarRenderer.cs) |
+| 方案一双环图形化详情仪表盘（圆弧表盘、面积走势、堆叠内存、网速波形） | [DetailPopoverWindow.xaml](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml)、[DetailPopoverWindow.xaml.cs](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml.cs) |
 | 应用生命周期、全局异常兜底、零托盘二次唤出与菜单装配 | [App.xaml.cs](../../src/TaskbarMonitor/App.xaml.cs)、[AppLogger.cs](../../src/TaskbarMonitor/Infrastructure/AppLogger.cs) |
 | 品牌矢量源与多尺寸可执行文件图标 | [logo.svg](../../assets/logo.svg)、[app.ico](../../assets/app.ico) |
 

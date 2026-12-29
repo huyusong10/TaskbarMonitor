@@ -1,35 +1,30 @@
 ---
-kind: trap
+kind: decision
 group: taskbar
-summary: "改 Win11 任务栏贴合、悬浮缩略图保活、靠右托盘锚定或全屏隐藏时必读，明确禁用 SetParent 的依据与 explorer.exe 钩子定向插回机制。"
+summary: "改 Win11 任务栏嵌入、双进程权限边界、分层子窗绘制或 Explorer 重启自愈时必读，说明为何从顶层浮窗迁移至双进程同权限 WS_CHILD 架构。"
 ---
 
-# 任务栏层级、悬浮缩略图与禁用 SetParent
+# Win11 任务栏同权限分层子窗嵌入与零闪烁架构
 
 ## 触发条件
 
-修改 [TaskbarTracker.cs](../../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs)、[NativeMethods.cs](../../src/TaskbarMonitor/Taskbar/NativeMethods.cs) 或 [OverlayBarWindow.xaml.cs](../../src/TaskbarMonitor/UI/OverlayBarWindow.xaml.cs) 中的窗口样式、定位坐标、Z-order 纠偏或全屏检测逻辑。
+修改 [Program.cs](../../src/TaskbarMonitor/Program.cs)、[ProcessElevationHelper.cs](../../src/TaskbarMonitor/Ipc/ProcessElevationHelper.cs)、[TaskbarChildHost.cs](../../src/TaskbarMonitor/Taskbar/TaskbarChildHost.cs)、[TaskbarBarRenderer.cs](../../src/TaskbarMonitor/UI/TaskbarBarRenderer.cs) 或 [TaskbarTracker.cs](../../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs)。
 
-## 容易误判的原因与实测依据
+## 演进依据与本机实测事实
 
-1. **DeskBand 与 `SetParent` 均不可用**：Windows 11 重写任务栏后已移除传统 `IDeskBand` 扩展接口。若改用 `SetParent` 将子窗硬插进 `Shell_TrayWnd`，因为本程序以管理员权限（High IL）运行读取 CPU MSR，而 `explorer.exe` 为普通权限（Medium IL），跨 UIPI 边界挂接极易导致输入队列死锁或 Explorer 假死，且 XAML 合成层重绘会覆盖 Win32 子窗。
-2. **切窗口与悬浮任务栏导致消失或闪烁的根因**：
-   - 鼠标悬浮任务栏应用图标弹缩略图（`TaskListThumbnailWnd` / `Xaml_WindowedPopupClass`）或点击任务栏图标切窗时，Windows 会将 `Shell_TrayWnd` 抬升到 `TopMost` 顶部压住独立浮窗。
-   - 若将常驻条插在 `GetWindow(Shell_TrayWnd, GW_HWNDPREV)` 后方，实测该句柄常是 `Shell_TrayWnd` 拥有的 `tooltips_class32` 或 `Xaml_WindowedPopupClass`，把常驻条夹进 owner 组内部后，Explorer 每次刷新提示框或任务栏状态都会把 `Shell_TrayWnd` 重新顶回常驻条上方。
-   - 若仅按 `DispatcherPriority.Background` 排队处理 `EVENT_SYSTEM_FOREGROUND`，或在 `explorer.exe` 钩子里加 80 ms 硬节流丢事件，且全屏检测未排除 `XamlExplorerHostIslandWindow`、`Windows.UI.Core.CoreWindow`、`WS_EX_TOOLWINDOW` 与 DWM Cloaked 窗口，切窗与 Alt+Tab 都会产生明显的数十至数百毫秒闪烁。
-   - 对 `Shell_TrayWnd` 执行纯 `SetWindowPos` 重排时 Windows 不发任何 WinEvent，缺少极轻量巡检兜底时常驻条会等到下一次 1 秒采样才恢复。
-3. **跨 DPI 多屏漂移**：多显示器不同缩放比下，WPF `Window.Left` / `Top` 易按主屏 DPI 换算产生偏移。
+1. **独立 `HWND_TOPMOST` 浮窗无法实现 0 帧不闪**：早期单进程高权限浮窗与 `Shell_TrayWnd` 同处 `ZBID_DESKTOP` 置顶层，点击任务栏图标切窗或悬浮弹缩略图时内核原子抬升 `Shell_TrayWnd`，进程外异步 `SetWinEventHook` 始终存在 0.3~2 ms（静默重排达数十 ms）竞态窗口，高刷屏肉眼必闪。
+2. **禁止高权限进程直挂 `SetParent`，也禁止把 WPF `AllowsTransparency` 顶层窗强转 `WS_CHILD`**：`explorer.exe` 为普通权限（Medium IL），高权限进程跨 UIPI 挂 `SetParent` 易致输入队列死锁；而 WPF 透明顶层 `Window` 强转子窗会出现黑底或透明失效。
+3. **本机 Win11 23H2（Build `22631.3593`）任务栏子窗树实测**：`Shell_TrayWnd` 直接子窗中，XAML 渲染层 `Windows.UI.Composition.DesktopWindowContentBridge` 位于最底层（带 `WS_EX_NOREDIRECTIONBITMAP`）。普通权限进程直接以 `WS_CHILD | WS_CLIPSIBLINGS | WS_VISIBLE | WS_EX_LAYERED` 创建子窗并置顶（`HWND_TOP`），经 `UpdateLayeredWindow` 提交 32 位预乘 BGRA 位图可完美压在 XAML 层上方，切窗与抬升任务栏实测 0 丢帧。
 
 ## 当前方案与边界
 
-- **非侵入透明置顶窗 + 物理像素定位**：常驻条设置 `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`，统一用目标屏物理像素与有效 DPI 通过 `SetWindowPos` 定位并缓存上次坐标（未变时跳过调用）；靠右停靠时读取 `TrayNotifyWnd`（副屏回退 `ClockButton` 或预留 84 DIP）左缘并在 `SizeChanged` 时即时重算。
-- **UI 线程同步微秒级纠偏 + 事件全覆盖**：`WINEVENT_OUTOFCONTEXT` 回调本就在 UI 线程运行，订阅全局 `EVENT_SYSTEM_FOREGROUND`、`EVENT_SYSTEM_SWITCHSTART..MINIMIZEEND` 以及 `explorer.exe` 进程上的 `EVENT_SYSTEM_CAPTURESTART..CAPTUREEND` 与 `EVENT_OBJECT_SHOW..FOCUS`，去掉丢事件的 80 ms 节流，回调里直接同步调用 `EnsureAboveTaskbar`（未被压住时仅走一次 `GetWindow` 链巡检即返回，零 `SetWindowPos` 开销），随后启动 6 拍 20 ms 短脉冲补校覆盖动画尾帧，并辅以 200 ms 后台巡检兜住无 WinEvent 的静默重排。右键原生菜单打开期间暂停自动置顶，防止反压菜单。
-- **单次无拷贝置顶**：确认 `Shell_TrayWnd` 跑到上方后，单次调用 `SetWindowPos(HWND_TOPMOST, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOSENDCHANGING)`，既避免夹进 `Shell_TrayWnd` 的 owner 组，又消除位图拷贝闪屏；Win11 开始菜单、搜索与控制中心位于更高系统 Z-order band，不会被普通 `HWND_TOPMOST` 遮挡。
-- **Explorer 重启自愈**：窗口 `WndProc` 监听 `RegisterWindowMessage("TaskbarCreated")`，自动重绑新 `explorerPid` 的事件钩子并重置坐标缓存。
-- **同屏真实全屏避让**：`IsFullscreenAppActiveOnMonitor` 仅比较同屏前景窗口，并排除桌面、任务栏、Alt+Tab 切换器、开始/搜索/输入体验壳层类名、`WS_EX_TOOLWINDOW` 与 DWM Cloaked 窗口，杜绝切窗与副屏全屏误隐藏。
-- **平台硬边界**：在不注入 `explorer.exe` 且禁用跨权限 `SetParent` 的前提下，直接点击任务栏时 `win32k` 先抬升 `Shell_TrayWnd`、`WINEVENT_OUTOFCONTEXT` 异步抵达之间仍存在约 0.3~2 ms 的内核竞态窗口；高刷屏若恰逢垂直同步落入该窗口，偶发 1 帧极短暂微闪属于非注入浮窗架构的 OS 上限。
+- **单 EXE 双进程权限隔离**：`app.manifest` 声明 `asInvoker`。普通双击时 UI 在 Medium IL 运行，按需 `runas` 拉起无头高权限 `--sensor` 采集代理（拒绝 UAC 则透明回退本进程降级采集）；计划任务或管理员终端以 High IL 启动时，借 `explorer.exe` 令牌通过 `CreateProcessWithTokenW` 降权派生 `--ui` 进程，自身原地转入 `--sensor` 代理，全程零 UAC 弹窗。
+- **安全命名管道 + 防孤儿进程**：高权限采集代理用 SDDL `D:(A;;GA;;;{当前用户SID})S:(ML;;NW;;;ME)` 创建命名管道，仅允许当前用户普通权限 UI 读写，并监听 `--parent-pid` 在 UI 退出或异常崩溃后自动释放退出。
+- **纯 Win32 分层子窗 + 离屏光栅化**：[TaskbarBarRenderer.cs](../../src/TaskbarMonitor/UI/TaskbarBarRenderer.cs) 仅在数据、画刷、布局或 DPI 变化时以 `RenderTargetBitmap (Pbgra32)` 离屏渲染，写入 [TaskbarChildHost.cs](../../src/TaskbarMonitor/Taskbar/TaskbarChildHost.cs) 复用的 32 位 `DIBSection` 并以父窗客户区相对坐标调用 `UpdateLayeredWindow`。
+- **零阻塞线程红线**：跨进程 `SetParent` 会隐式关联输入状态，UI 线程严禁同步采集、同步拉起子进程或长时间阻塞；所有硬件轮询与计划任务操作均隔离在无头 `--sensor` 进程执行。
+- **Explorer 重启自愈**：独立隐藏顶层 `HwndSource` 监听 `TaskbarCreated` 广播，Explorer 重启后自动销毁旧句柄并在新 `Shell_TrayWnd` 中重建子窗与重绘。
 
 ## 验收入口与重评条件
 
-- 验收见[验证手册](../engineering/verification.md#1-基础渲染与交互验收)的“悬浮缩略图保活”与“左右停靠”项。
-- **重评条件**：若未来微软开放官方 Windows 11 任务栏自定义常驻条 API，或程序改为拆出普通权限 UI 进程且确认新系统版本稳定支持原生承载，可重新评估承载方式。
+- 验收见[验证手册](../engineering/verification.md#1-基础渲染与交互验收)。
+- **重评条件**：若未来 Windows 11 大版本调整 `DesktopWindowContentBridge` 子窗层级或禁止 Win32 `WS_CHILD | WS_EX_LAYERED` 覆盖 XAML 合成层，优先评估调整子窗重挂策略或回退官方 `AppBar` 顶部独立停靠栏。

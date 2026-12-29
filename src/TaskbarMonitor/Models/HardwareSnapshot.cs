@@ -94,13 +94,15 @@ public sealed record BatteryMetrics(
     float? PowerRateW);
 
 /// <summary>
-/// 历史走势采样点（常驻后台仅维护极轻的 60 点环形缓冲供展开面板即看曲线）
+/// 历史走势采样点（常驻后台仅维护极轻的 60 点环形缓冲供展开面板即看温度功耗曲线与网速波形）
 /// </summary>
 public sealed record TelemetryHistoryPoint(
     float? CpuTempC,
     float? CpuPowerW,
     float? PrimaryGpuTempC,
-    float? PrimaryGpuPowerW);
+    float? PrimaryGpuPowerW,
+    double NetDownBytesPerSec = 0,
+    double NetUpBytesPerSec = 0);
 
 /// <summary>
 /// 每次轮询产出的整机硬件快照
