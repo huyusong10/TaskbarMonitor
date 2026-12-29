@@ -13,14 +13,21 @@ using TaskbarMonitor.Taskbar;
 
 namespace TaskbarMonitor.UI;
 
+internal enum ProcessMenuOutcome
+{
+    Cancelled,
+    Copied,
+    LaunchedExternal
+}
+
 /// <summary>
 /// 统一四段定高 iStat Menus 风格单区详情面板：
 /// - 全部活跃分区（CPU / 活跃 GPU / RAM / NET）严格锁定相同外框尺寸（344x444 DIP，总窗 364x464 DIP）与三卡片纵向网格：
 ///   卡片 1（116 DIP）：主读数 + 60 秒图形趋势；
 ///   卡片 2（120 DIP）：硬件专属核心细分仪表；
-///   卡片 3（138 DIP）：锁定 5 行槽位的 Top 应用排行（不足 5 行安静留白，杜绝高度抖动）。
+///   卡片 3（138 DIP）：锁定 5 行槽位的 Top 应用排行（不足 5 行安静留白，杜绝高度抖动，支持右键进程操作）。
 /// - D3 休眠显卡采用精简定高小卡（344x148 DIP，总窗 364x168 DIP），零唤醒硬件。
-/// - 彻底移除弹窗内重复按钮（任务管理器与设置统一归入右键原生菜单），顶部只留徽标、型号与状态副标。
+/// - 顶部标题栏支持滚轮切换相邻硬件槽位，点击右侧图钉可固定悬浮并拖动到任意位置（仅当次生效，关闭自动复位）。
 /// </summary>
 public partial class DetailPopoverWindow : Window
 {
@@ -45,10 +52,15 @@ public partial class DetailPopoverWindow : Window
     private readonly Func<bool> _isPointerClickingOnBar;
     private readonly Action<BarSlotHitRegion?> _onActiveSlotChanged;
     private readonly Action<int> _onSwitchAdjacentSlot;
+    private readonly Func<NativeMethods.POINT, ProcessUsageEntry, ProcessMenuOutcome>? _onProcessRowRightClick;
 
     private IntPtr _hwnd;
     private bool _hasShownOnce;
     private bool _allowClose;
+    private bool _isPinned;
+    private bool _hasCustomDragPos;
+    private bool _suppressDeactivateForContextMenu;
+    private Brush _activeAccentBrush = DashboardPalette.Light.CpuColor;
     private DashboardThemeKey? _lastThemeKey;
     private BarSlotHitRegion? _activeSlot;
     private TaskbarChildHost? _lastHost;
@@ -219,13 +231,16 @@ public partial class DetailPopoverWindow : Window
         AppConfig config,
         Func<bool> isPointerClickingOnBar,
         Action<BarSlotHitRegion?> onActiveSlotChanged,
-        Action<int> onSwitchAdjacentSlot)
+        Action<int> onSwitchAdjacentSlot,
+        Func<NativeMethods.POINT, ProcessUsageEntry, ProcessMenuOutcome>? onProcessRowRightClick = null)
     {
         _config = config;
         _isPointerClickingOnBar = isPointerClickingOnBar;
         _onActiveSlotChanged = onActiveSlotChanged;
         _onSwitchAdjacentSlot = onSwitchAdjacentSlot;
+        _onProcessRowRightClick = onProcessRowRightClick;
         InitializeComponent();
+        UpdatePinButtonVisual();
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -258,7 +273,7 @@ public partial class DetailPopoverWindow : Window
     protected override void OnDeactivated(EventArgs e)
     {
         base.OnDeactivated(e);
-        if (!IsOpen) return;
+        if (!IsOpen || _isPinned || _suppressDeactivateForContextMenu) return;
 
         // 仅在窗口仍为前景或用户明确正在点击任务栏常驻条时保留开启；切往其他应用/Win/Alt+Tab 立即收起
         if (_hwnd != IntPtr.Zero && NativeMethods.GetForegroundWindow() == _hwnd)
@@ -272,6 +287,98 @@ public partial class DetailPopoverWindow : Window
         }
 
         HidePopover();
+    }
+
+    private void PinButton_Click(object sender, RoutedEventArgs e)
+    {
+        _isPinned = !_isPinned;
+        if (!_isPinned)
+        {
+            _hasCustomDragPos = false;
+            if (_activeSlot is not null && _lastHost is not null)
+            {
+                PositionAboveSlot(_lastHost, _activeSlot, forceReposition: true);
+            }
+        }
+        UpdatePinButtonVisual();
+    }
+
+    private void PinButton_MouseHoverChanged(object sender, MouseEventArgs e)
+    {
+        UpdatePinButtonVisual();
+    }
+
+    private void HeaderDragBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isPinned || e.ChangedButton != MouseButton.Left || e.ButtonState != MouseButtonState.Pressed)
+        {
+            return;
+        }
+
+        if (e.OriginalSource is DependencyObject dep && IsDescendantOf(dep, PinButton))
+        {
+            return;
+        }
+
+        try
+        {
+            DragMove();
+            _hasCustomDragPos = true;
+        }
+        catch (InvalidOperationException)
+        {
+            // 鼠标已抬起导致 DragMove 无法启动时静默忽略
+        }
+    }
+
+    private void HeaderDragBar_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (e.Delta == 0) return;
+        _onSwitchAdjacentSlot(e.Delta > 0 ? -1 : +1);
+        e.Handled = true;
+    }
+
+    private void UpdatePinButtonVisual()
+    {
+        if (PinButton is null || PinButtonChrome is null || PinIconPath is null || PinIconRotate is null)
+        {
+            return;
+        }
+
+        PinIconRotate.Angle = _isPinned ? 0 : 45;
+        PinButton.ToolTip = _isPinned
+            ? "取消固定（恢复自动收起并回到槽位上方）"
+            : "固定悬浮（切窗口不收起，可拖动）";
+        HeaderDragBar.Cursor = _isPinned ? Cursors.SizeAll : Cursors.Arrow;
+
+        if (_isPinned)
+        {
+            PinButtonChrome.Background = _activeAccentBrush;
+            PinIconPath.Fill = _palette.BadgeSolidFg;
+        }
+        else if (PinButton.IsMouseOver)
+        {
+            PinButtonChrome.Background = _palette.PillBg;
+            PinIconPath.Fill = _palette.TextMain;
+        }
+        else
+        {
+            PinButtonChrome.Background = Brushes.Transparent;
+            PinIconPath.Fill = _palette.TextMuted;
+        }
+    }
+
+    private static bool IsDescendantOf(DependencyObject? source, DependencyObject ancestor)
+    {
+        var current = source;
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor)) return true;
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
     }
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -392,6 +499,9 @@ public partial class DetailPopoverWindow : Window
         bool wasOpen = IsOpen;
         BarSlotHitRegion? prevSlot = _activeSlot;
         _activeSlot = null;
+        _isPinned = false;
+        _hasCustomDragPos = false;
+        UpdatePinButtonVisual();
 
         if (wasOpen)
         {
@@ -436,7 +546,7 @@ public partial class DetailPopoverWindow : Window
 
     internal void UpdateIfOpen(HardwareSnapshot snapshot, TaskbarChildHost host, BarSlotHitRegion? refreshedSlot, bool isSystemLight)
     {
-        if (!IsOpen) return;
+        if (!IsOpen || _suppressDeactivateForContextMenu) return;
 
         if (refreshedSlot is not null)
         {
@@ -511,6 +621,8 @@ public partial class DetailPopoverWindow : Window
     private void PositionAboveSlot(TaskbarChildHost host, BarSlotHitRegion slot, bool forceReposition, bool showWindow = true)
     {
         if (_hwnd == IntPtr.Zero) return;
+        // 固定悬浮且用户手动拖动后保留当前屏幕位置，不再被 1Hz 刷新或切槽位拉回任务栏上方
+        if (_isPinned && _hasCustomDragPos) return;
         var tb = host.CurrentTaskbar;
         if (tb is null) return;
 
@@ -602,14 +714,17 @@ public partial class DetailPopoverWindow : Window
         }
 
         HeaderTitleText.Foreground = _palette.TextMain;
+        UpdatePinButtonVisual();
     }
 
     private void SetHeader(string badgeText, Brush badgeBg, string titleText, string? rightStatusText = null, Brush? rightStatusBrush = null, FrameworkElement? rightExtraElement = null)
     {
+        _activeAccentBrush = badgeBg;
         HeaderBadge.Background = badgeBg;
         HeaderBadgeText.Text = badgeText;
         HeaderBadgeText.Foreground = _palette.BadgeSolidFg;
         HeaderTitleText.Text = titleText;
+        UpdatePinButtonVisual();
 
         HeaderRightHost.Children.Clear();
         if (rightExtraElement is not null)
@@ -1132,21 +1247,27 @@ public partial class DetailPopoverWindow : Window
         ContentHost.Children.Add(BuildMemoryBreakdownCard(mem));
 
         // 卡片 3（138 DIP）：锁定 5 行槽位的 Top 专用内存应用排行
+        string memEmptyHint = snapshot.DetailScope == DetailSectionKind.Memory && mem.TopProcesses is not null
+            ? "暂无活跃进程数据"
+            : "正在统计内存进程...";
         ContentHost.Children.Add(BuildTopProcessCard(
             "专用内存排行",
             $"{mem.ProcessCount} 进程",
             mem.TopProcesses,
             _palette.RamColor,
-            "暂无活跃进程数据"));
+            memEmptyHint));
     }
 
     private Border BuildMemoryTrendCard(HardwareSnapshot snapshot, MemoryMetrics mem)
     {
         var stack = new StackPanel();
 
-        Brush pctBrush = mem.PhysicalUsedPercent >= 90 ? _palette.DangerText
-            : mem.PhysicalUsedPercent >= 80 ? _palette.WarnText
-            : _palette.TextMain;
+        Brush pctBrush = HardwareFormatter.GetMemoryPressureLevel(mem.PhysicalUsedPercent, mem.CommitPercent) switch
+        {
+            MemoryPressureLevel.Danger => _palette.DangerText,
+            MemoryPressureLevel.Warning => _palette.WarnText,
+            _ => _palette.TextMain
+        };
 
         var leftBlock = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Bottom };
         leftBlock.Children.Add(CreateText($"{mem.PhysicalUsedPercent:0}%", 20, FontWeights.Bold, pctBrush, vAlign: VerticalAlignment.Bottom));
@@ -1216,8 +1337,8 @@ public partial class DetailPopoverWindow : Window
         });
         stack.Children.Add(barSection);
 
-        Brush commitBrush = mem.CommitPercent >= 92 ? _palette.DangerText
-            : mem.CommitPercent >= 80 ? _palette.WarnText
+        Brush commitBrush = mem.CommitPercent >= 95 ? _palette.DangerText
+            : mem.CommitPercent >= 90 ? _palette.WarnText
             : _palette.TextMain;
         string commitVal = $"{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes)}/{HardwareFormatter.FormatGigabytesCompactValue(mem.CommitLimitBytes)}G ({mem.CommitPercent:0}%)";
         string poolVal = $"{HardwareFormatter.FormatBytesReadable(mem.KernelPagedBytes)} / {HardwareFormatter.FormatBytesReadable(mem.KernelNonPagedBytes)}";
@@ -1259,12 +1380,15 @@ public partial class DetailPopoverWindow : Window
         ContentHost.Children.Add(BuildNetworkBreakdownCard(net, peakBytesPerSec));
 
         // 卡片 3（138 DIP）：锁定 5 行槽位的活跃 TCP 连接 Top 5 应用排行
+        string netEmptyHint = snapshot.DetailScope == DetailSectionKind.Network && net.TopTcpProcesses is not null
+            ? "当前无活跃 TCP 连接"
+            : "正在统计活跃连接...";
         ContentHost.Children.Add(BuildTopProcessCard(
             "活跃 TCP 连接排行",
             "ESTABLISHED",
             net.TopTcpProcesses,
             _palette.NetDownColor,
-            "当前无活跃 TCP 连接"));
+            netEmptyHint));
     }
 
     private (Border Card, double PeakBytesPerSec) BuildNetworkTrendCard(HardwareSnapshot snapshot, NetworkMetrics net)
@@ -1372,10 +1496,23 @@ public partial class DetailPopoverWindow : Window
         for (int i = 0; i < count; i++)
         {
             var item = entries[i];
-            var row = new Grid { Height = 20 };
+            var row = new Grid
+            {
+                Height = 20,
+                Background = Brushes.Transparent,
+                Cursor = Cursors.Hand,
+                ToolTip = item.InstanceCount > 1
+                    ? $"{item.Name}（{item.InstanceCount} 个实例，主 PID {item.Pid}）右键查看操作"
+                    : $"{item.Name}（PID {item.Pid}）右键查看操作"
+            };
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
             row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+            row.MouseRightButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                HandleProcessRowRightClick(item);
+            };
 
             var nameRow = new DockPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
             if (item.InstanceCount > 1)
@@ -1413,6 +1550,53 @@ public partial class DetailPopoverWindow : Window
 
         stack.Children.Add(listHost);
         return CreateFixedCard(Card3HeightDip, bottomMargin: 0, stack);
+    }
+
+    private void HandleProcessRowRightClick(ProcessUsageEntry item)
+    {
+        if (_onProcessRowRightClick is null || !IsOpen) return;
+
+        var screenPoint = NativeMethods.GetCursorScreenPosition();
+        ProcessMenuOutcome outcome;
+        _suppressDeactivateForContextMenu = true;
+        try
+        {
+            outcome = _onProcessRowRightClick(screenPoint, item);
+        }
+        finally
+        {
+            _suppressDeactivateForContextMenu = false;
+        }
+
+        if (!IsOpen) return;
+
+        switch (outcome)
+        {
+            case ProcessMenuOutcome.LaunchedExternal:
+                if (!_isPinned) HidePopover();
+                break;
+
+            case ProcessMenuOutcome.Copied:
+                Activate();
+                if (_hwnd != IntPtr.Zero) _ = NativeMethods.SetForegroundWindow(_hwnd);
+                break;
+
+            default:
+                // 菜单取消后：若鼠标仍在详情面板内则恢复前景焦点使后续点外部可正常自动收起，否则非固定态直接收起
+                if (!_isPinned && _hwnd != IntPtr.Zero && NativeMethods.GetWindowRect(_hwnd, out var rect))
+                {
+                    var pt = NativeMethods.GetCursorScreenPosition();
+                    bool inside = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+                    if (!inside && NativeMethods.GetForegroundWindow() != _hwnd)
+                    {
+                        HidePopover();
+                        break;
+                    }
+                }
+                Activate();
+                if (_hwnd != IntPtr.Zero) _ = NativeMethods.SetForegroundWindow(_hwnd);
+                break;
+        }
     }
 
     internal readonly record struct CoreBarPlacement(

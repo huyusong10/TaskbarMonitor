@@ -1,6 +1,8 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Threading;
 using TaskbarMonitor.Infrastructure;
@@ -93,7 +95,8 @@ public partial class App : Application
             _config,
             isPointerClickingOnBar: () => _childHost.IsPointerClickingOnBar(),
             onActiveSlotChanged: HandleActiveSlotChanged,
-            onSwitchAdjacentSlot: SwitchAdjacentDetailSlot);
+            onSwitchAdjacentSlot: SwitchAdjacentDetailSlot,
+            onProcessRowRightClick: ShowProcessRowContextMenu);
 
         _childHost = new TaskbarChildHost(
             _config,
@@ -436,6 +439,125 @@ public partial class App : Application
         _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
     }
 
+    private ProcessMenuOutcome ShowProcessRowContextMenu(NativeMethods.POINT screenPoint, ProcessUsageEntry entry)
+    {
+        string? imagePath = entry.Pid > 0 ? ProcessElevationHelper.TryGetProcessImagePath((uint)entry.Pid) : null;
+        bool canLocate = !string.IsNullOrWhiteSpace(imagePath) && File.Exists(imagePath);
+        var outcome = ProcessMenuOutcome.Cancelled;
+
+        _nativeMenu.ShowAt(screenPoint, menu =>
+        {
+            menu.AddItem(
+                canLocate ? "打开程序所在目录" : "打开程序所在目录（受保护进程无权读取路径）",
+                () =>
+                {
+                    if (!canLocate || string.IsNullOrWhiteSpace(imagePath)) return;
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{imagePath}\"")
+                        {
+                            UseShellExecute = true
+                        });
+                        outcome = ProcessMenuOutcome.LaunchedExternal;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Warn($"打开进程所在目录失败: {imagePath}", ex);
+                    }
+                },
+                isEnabled: canLocate);
+
+            menu.AddItem("复制进程名与 PID", () =>
+            {
+                try
+                {
+                    Clipboard.SetText($"{entry.Name} (PID: {entry.Pid})");
+                    outcome = ProcessMenuOutcome.Copied;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("复制进程信息到剪贴板失败", ex);
+                }
+            });
+
+            menu.AddSeparator();
+            menu.AddItem("打开任务管理器", () =>
+            {
+                try
+                {
+                    Process.Start(new ProcessStartInfo("taskmgr.exe") { UseShellExecute = true });
+                    outcome = ProcessMenuOutcome.LaunchedExternal;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Warn("启动任务管理器失败", ex);
+                }
+            });
+        });
+
+        return outcome;
+    }
+
+    private static string GetAppVersionText()
+    {
+        var infoAttr = typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
+        if (!string.IsNullOrWhiteSpace(infoAttr?.InformationalVersion))
+        {
+            int plusIdx = infoAttr.InformationalVersion.IndexOf('+');
+            return plusIdx > 0 ? infoAttr.InformationalVersion[..plusIdx] : infoAttr.InformationalVersion;
+        }
+        var ver = typeof(App).Assembly.GetName().Version;
+        return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.0.0";
+    }
+
+    private static void LaunchPawnIoInstaller()
+    {
+        try
+        {
+            string scriptPath = Path.Combine(AppContext.BaseDirectory, "install-deps.cmd");
+            if (File.Exists(scriptPath))
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = scriptPath,
+                    WorkingDirectory = AppContext.BaseDirectory,
+                    UseShellExecute = true,
+                    Verb = "runas"
+                });
+                return;
+            }
+
+            // 同目录不含 install-deps.cmd（如仅复制了单个 exe）时，退回提权 PowerShell 调用 winget 安装
+            const string psCmd =
+                "Write-Host '[TaskbarMonitor] Installing PawnIO driver via winget...'; " +
+                "if (Get-Command winget -ErrorAction SilentlyContinue) { " +
+                "winget install -e --id namazso.PawnIO --accept-package-agreements --accept-source-agreements " +
+                "} else { " +
+                "Write-Host 'winget not found. Please install PawnIO manually from https://pawnio.eu/'; " +
+                "}; " +
+                "Write-Host 'Done. Please restart TaskbarMonitor.'; Read-Host 'Press Enter to close'";
+
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -Command \"{psCmd}\"",
+                UseShellExecute = true,
+                Verb = "runas"
+            });
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
+        {
+            // 用户在 UAC 对话框点取消，静默返回
+            AppLogger.Info("用户取消了 PawnIO 驱动安装提权");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn("启动 PawnIO 驱动安装器失败", ex);
+            MessageBox.Show($"无法启动 PawnIO 安装程序：{ex.Message}", "TaskbarMonitor",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+    }
+
     private int CountEnabledItems()
     {
         int count = 0;
@@ -451,10 +573,17 @@ public partial class App : Application
 
     private void BuildNativeMenu(NativeContextMenu.MenuBuilder menu)
     {
+        // 仅在检测到缺少 PawnIO 驱动降级时置顶显示一键安装入口，已安装机器保持菜单清爽
+        if (_latestSnapshot is { IsPawnIoInstalled: false })
+        {
+            menu.AddItem("安装 PawnIO 驱动（恢复 CPU 温功耗）", LaunchPawnIoInstaller);
+            menu.AddSeparator();
+        }
+
         // 1. 显示内容
         menu.AddSubMenu("显示内容", sub =>
         {
-            sub.AddItem("CPU（温度、功耗、频率、占用）", () =>
+            sub.AddItem("CPU（占用、温度、频率、功耗）", () =>
             {
                 if (_config.ShowCpu && CountEnabledItems() <= 1) return;
                 _config.ShowCpu = !_config.ShowCpu;
@@ -690,14 +819,37 @@ public partial class App : Application
         {
             _ = Task.Run(async () =>
             {
-                string info = await _sensorClient.GetDiagnosticSummaryAsync();
+                string diag = await _sensorClient.GetDiagnosticSummaryAsync();
+                string configMode = AppConfig.IsPortableConfigActive ? "便携模式（程序目录）" : "用户目录模式";
+                string info = $"TaskbarMonitor v{GetAppVersionText()}\n配置模式：{configMode}\n配置文件：{AppConfig.ActiveConfigFilePath}\n\n{diag}";
                 if (_latestSnapshot is { IsPawnIoInstalled: false })
                 {
-                    info += "\n\n提示：当前系统未检测到 PawnIO 驱动，CPU 温度与功耗已自动降级。可运行 winget install -e --id namazso.PawnIO 安装后重启。";
+                    info += "\n\n提示：当前系统未检测到 PawnIO 驱动，CPU 温度与功耗已自动降级。可在右键菜单直接点击“安装 PawnIO 驱动”，安装完成后重启本程序。";
                 }
                 await Dispatcher.InvokeAsync(() =>
                     MessageBox.Show(info, "TaskbarMonitor 传感器状态", MessageBoxButton.OK, MessageBoxImage.Information));
             });
+        });
+
+        menu.AddItem("打开配置所在目录", () =>
+        {
+            try
+            {
+                string cfgFile = AppConfig.ActiveConfigFilePath;
+                if (File.Exists(cfgFile))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{cfgFile}\"") { UseShellExecute = true });
+                }
+                else
+                {
+                    Directory.CreateDirectory(AppConfig.ActiveConfigDirectory);
+                    Process.Start(new ProcessStartInfo("explorer.exe", AppConfig.ActiveConfigDirectory) { UseShellExecute = true });
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("打开配置所在目录失败", ex);
+            }
         });
 
         menu.AddItem("打开日志目录", () =>

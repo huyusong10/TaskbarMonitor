@@ -11,6 +11,13 @@ public enum TemperatureAlertLevel
     Danger
 }
 
+public enum MemoryPressureLevel
+{
+    Normal,
+    Warning,
+    Danger
+}
+
 public enum DeviceAccentKind
 {
     Cpu,
@@ -122,6 +129,18 @@ public static partial class HardwareFormatter
         if (tempC.Value >= warningThresholdC + 10) return TemperatureAlertLevel.Danger;
         if (tempC.Value >= warningThresholdC) return TemperatureAlertLevel.Warning;
         return TemperatureAlertLevel.Normal;
+    }
+
+    /// <summary>
+    /// 内存压力分级预警阈值：物理占用 >= 85% 或已提交页 >= 90% 触发琥珀预警，物理 >= 92% 或已提交 >= 95% 触发红色告警
+    /// </summary>
+    public static MemoryPressureLevel GetMemoryPressureLevel(float physicalUsedPercent, float commitPercent)
+    {
+        float phys = float.IsFinite(physicalUsedPercent) ? Math.Clamp(physicalUsedPercent, 0f, 100f) : 0f;
+        float commit = float.IsFinite(commitPercent) ? Math.Clamp(commitPercent, 0f, 100f) : 0f;
+        if (phys >= 92f || commit >= 95f) return MemoryPressureLevel.Danger;
+        if (phys >= 85f || commit >= 90f) return MemoryPressureLevel.Warning;
+        return MemoryPressureLevel.Normal;
     }
 
     public static string FormatPowerValue(float? powerW)

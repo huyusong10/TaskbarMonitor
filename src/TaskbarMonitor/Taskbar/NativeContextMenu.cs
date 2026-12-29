@@ -48,12 +48,17 @@ internal sealed class NativeContextMenu : IDisposable
 
         internal uint CurrentNextId => _nextId;
 
-        public void AddItem(string text, Action onClick, bool isChecked = false)
+        public void AddItem(string text, Action onClick, bool isChecked = false, bool isEnabled = true)
         {
             uint id = _nextId++;
-            uint flags = NativeMethods.MF_STRING | (isChecked ? NativeMethods.MF_CHECKED : 0);
+            uint flags = NativeMethods.MF_STRING
+                | (isChecked ? NativeMethods.MF_CHECKED : 0)
+                | (isEnabled ? 0 : NativeMethods.MF_GRAYED);
             _ = NativeMethods.AppendMenu(_hMenu, flags, id, text);
-            _actions[id] = onClick;
+            if (isEnabled)
+            {
+                _actions[id] = onClick;
+            }
         }
 
         public void AddSeparator()

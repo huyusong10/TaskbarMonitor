@@ -112,6 +112,24 @@ public sealed class AppConfigTests : IDisposable
         }
     }
 
+    [Fact]
+    public void ResolveConfigFilePath_PrefersPortableConfigWhenPresentNextToExe()
+    {
+        // 程序目录不存在 config.json 时回退到默认 %LocalAppData% 路径
+        string withoutPortable = AppConfig.ResolveConfigFilePath(explicitFilePath: null, processDirectory: _tempDir);
+        Assert.Equal(AppConfig.DefaultConfigFilePath, withoutPortable);
+
+        // 程序目录放置 config.json 后立即切换为便携路径
+        string portablePath = Path.Combine(_tempDir, "config.json");
+        File.WriteAllText(portablePath, "{}");
+        string withPortable = AppConfig.ResolveConfigFilePath(explicitFilePath: null, processDirectory: _tempDir);
+        Assert.Equal(portablePath, withPortable);
+
+        // 显式指定路径优先级最高
+        string explicitPath = Path.Combine(_tempDir, "custom.json");
+        Assert.Equal(explicitPath, AppConfig.ResolveConfigFilePath(explicitFilePath: explicitPath, processDirectory: _tempDir));
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_tempDir, recursive: true); } catch { }

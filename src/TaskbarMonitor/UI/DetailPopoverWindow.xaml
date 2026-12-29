@@ -50,10 +50,16 @@
                     IsHitTestVisible="False" />
 
             <StackPanel Margin="12,10,12,10">
-                <!-- 统一净化标题栏（固定 24 DIP，去按钮）：色块徽标 + 硬件名 + 右侧轻量状态 -->
-                <Grid Height="24" Margin="0,0,0,8">
+                <!-- 统一净化标题栏（固定 24 DIP）：色块徽标 + 硬件名 + 右侧状态 + 轻量钉住按钮；支持滚轮切区与固定后拖动 -->
+                <Grid x:Name="HeaderDragBar"
+                      Height="24"
+                      Margin="0,0,0,8"
+                      Background="Transparent"
+                      MouseLeftButtonDown="HeaderDragBar_MouseLeftButtonDown"
+                      PreviewMouseWheel="HeaderDragBar_PreviewMouseWheel">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
 
@@ -83,6 +89,46 @@
                                 Grid.Column="1"
                                 Orientation="Horizontal"
                                 VerticalAlignment="Center" />
+
+                    <Button x:Name="PinButton"
+                            Grid.Column="2"
+                            Width="22"
+                            Height="22"
+                            Margin="6,0,0,0"
+                            Padding="0"
+                            BorderThickness="0"
+                            Background="Transparent"
+                            Cursor="Hand"
+                            Focusable="False"
+                            VerticalAlignment="Center"
+                            Click="PinButton_Click"
+                            MouseEnter="PinButton_MouseHoverChanged"
+                            MouseLeave="PinButton_MouseHoverChanged"
+                            ToolTip="固定悬浮（切窗口不收起，可拖动）">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </ControlTemplate>
+                        </Button.Template>
+                        <Border x:Name="PinButtonChrome"
+                                Width="22"
+                                Height="22"
+                                CornerRadius="5"
+                                Background="Transparent">
+                            <Path x:Name="PinIconPath"
+                                  Width="11.5"
+                                  Height="11.5"
+                                  Stretch="Uniform"
+                                  HorizontalAlignment="Center"
+                                  VerticalAlignment="Center"
+                                  RenderTransformOrigin="0.5,0.5"
+                                  Data="M16,12V4H17V2H7V4H8V12L6,14V16H11.2V22H12.8V16H18V14L16,12Z">
+                                <Path.RenderTransform>
+                                    <RotateTransform x:Name="PinIconRotate" Angle="45" />
+                                </Path.RenderTransform>
+                            </Path>
+                        </Border>
+                    </Button>
                 </Grid>
 
                 <!-- 统一三卡片固定高度内容区（活跃四区严格等高 444 DIP，休眠卡精简 148 DIP） -->

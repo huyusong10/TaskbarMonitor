@@ -130,7 +130,7 @@ public sealed class HardwareMonitorService : IDisposable
             // 按需补充 CPU 每核负载（优先 PDH 全核硬件效能，兜底墙钟 Idle 差分）与基于 CycleTime 的 Top 5 进程
             if (needCpuDetails && cpu is not null)
             {
-                var (fallbackCoreLoads, topCpuProcs, procCount, threadCount, _) = _processSampler.SampleCpuDetails(cpu.LoadPercent);
+                var (fallbackCoreLoads, topCpuProcs, procCount, threadCount, justInit) = _processSampler.SampleCpuDetails(cpu.LoadPercent);
                 var effectiveCores = pdhPerCoreLoads.Count > 0 ? pdhPerCoreLoads : fallbackCoreLoads;
                 var baseDetail = cpu.CpuDetail ?? new CpuDetailInfo(null, null, null, null, null, null, Environment.ProcessorCount, false);
                 cpu = cpu with
@@ -138,7 +138,8 @@ public sealed class HardwareMonitorService : IDisposable
                     CpuDetail = baseDetail with
                     {
                         PerCoreLoads = effectiveCores,
-                        TopProcesses = topCpuProcs,
+                        // 首次建立进程差分基线时返回 null，避免 UI 在 160ms 补推到达前误显“当前低负载空载”
+                        TopProcesses = justInit ? null : topCpuProcs,
                         ProcessCount = procCount > 0 ? procCount : null,
                         ThreadCount = threadCount > 0 ? threadCount : null,
                         UptimeSeconds = Environment.TickCount64 / 1000

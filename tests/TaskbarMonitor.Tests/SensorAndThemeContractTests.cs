@@ -547,6 +547,20 @@ public sealed class SensorAndThemeContractTests
         Assert.Equal(TemperatureAlertLevel.Normal, HardwareFormatter.GetTemperatureAlertLevel(float.NaN, 80));
     }
 
+    [Theory]
+    [InlineData(59f, 70f, MemoryPressureLevel.Normal)]
+    [InlineData(84.9f, 89.9f, MemoryPressureLevel.Normal)]
+    [InlineData(85f, 70f, MemoryPressureLevel.Warning)]
+    [InlineData(60f, 90f, MemoryPressureLevel.Warning)]
+    [InlineData(92f, 80f, MemoryPressureLevel.Danger)]
+    [InlineData(70f, 95f, MemoryPressureLevel.Danger)]
+    [InlineData(float.NaN, float.PositiveInfinity, MemoryPressureLevel.Normal)]
+    public void HardwareFormatter_GetMemoryPressureLevel_MatchesThresholds(
+        float physPct, float commitPct, MemoryPressureLevel expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.GetMemoryPressureLevel(physPct, commitPct));
+    }
+
     [Fact]
     public void NvidiaGpuProvider_MatchNvidiaAdapter_DoesNotBorrowSleepingSiblingWhenPciMissingFromActiveList()
     {

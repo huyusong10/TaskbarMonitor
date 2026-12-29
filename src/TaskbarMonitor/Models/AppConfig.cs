@@ -115,9 +115,45 @@ public sealed class AppConfig
         "TaskbarMonitor",
         "config.json");
 
+    public static string PortableConfigFilePath => Path.Combine(AppContext.BaseDirectory, "config.json");
+
+    /// <summary>
+    /// 解析生效的配置文件路径：若程序目录旁存在 config.json 则启用便携模式就地读写，
+    /// 否则回退到 %LocalAppData%\TaskbarMonitor\config.json，保证日常覆盖升级不丢配置。
+    /// </summary>
+    internal static string ResolveConfigFilePath(string? explicitFilePath = null, string? processDirectory = null)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitFilePath))
+        {
+            return explicitFilePath;
+        }
+
+        string baseDir = string.IsNullOrWhiteSpace(processDirectory) ? AppContext.BaseDirectory : processDirectory;
+        if (!string.IsNullOrWhiteSpace(baseDir))
+        {
+            string portablePath = Path.Combine(baseDir, "config.json");
+            if (File.Exists(portablePath))
+            {
+                return portablePath;
+            }
+        }
+
+        return DefaultConfigFilePath;
+    }
+
+    public static string ActiveConfigFilePath => ResolveConfigFilePath();
+
+    public static bool IsPortableConfigActive =>
+        string.Equals(ActiveConfigFilePath, PortableConfigFilePath, StringComparison.OrdinalIgnoreCase);
+
+    public static string ActiveConfigDirectory =>
+        Path.GetDirectoryName(ActiveConfigFilePath) ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "TaskbarMonitor");
+
     public static AppConfig Load(string? filePath = null)
     {
-        string path = filePath ?? DefaultConfigFilePath;
+        string path = ResolveConfigFilePath(filePath);
         try
         {
             if (File.Exists(path))
@@ -174,7 +210,7 @@ public sealed class AppConfig
 
     public void Save(string? filePath = null)
     {
-        string path = filePath ?? DefaultConfigFilePath;
+        string path = ResolveConfigFilePath(filePath);
         try
         {
             Normalize();

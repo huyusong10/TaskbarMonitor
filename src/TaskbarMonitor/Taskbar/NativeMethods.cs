@@ -47,6 +47,7 @@ internal static class NativeMethods
 
     // Win32 原生弹出菜单常量
     public const uint MF_STRING = 0x00000000;
+    public const uint MF_GRAYED = 0x00000001;
     public const uint MF_CHECKED = 0x00000008;
     public const uint MF_POPUP = 0x00000010;
     public const uint MF_SEPARATOR = 0x00000800;

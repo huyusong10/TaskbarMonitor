@@ -19,22 +19,23 @@ internal sealed class TaskbarBarRenderer
 {
     private const double BarHeightDip = 38.0;
 
-    // 样式 1（Standard 标准仪表槽）：计算 118、内存 122、网速 68 DIP
-    private const double StdComputeWidthDip = 118.0;
-    private const double StdComputeBarDip = 49.0;
-    private const double StdMemoryWidthDip = 122.0;
-    private const double StdMemoryBarDip = 56.0;
-    private const double StdNetworkWidthDip = 68.0;
+    // 样式 1（Standard 标准仪表槽）：统一三列严对齐网格 [44 徽标/进度条 | 36 占用%/频率 | 40 温度/功耗或内存]
+    private const double StdSlotWidthDip = 120.0;
+    private const double StdCol0Dip = 44.0;
+    private const double StdCol1Dip = 36.0;
+    private const double StdCol2Dip = 40.0;
+    private const double StdBarWidthDip = 44.0;
+    private const double StdNetworkWidthDip = 55.0;
 
-    // 样式 2（HighContrast 醒目大字）：去进度条，空间全给 13/12/11 粗体大字
+    // 样式 2（HighContrast 醒目大字）：去进度条，上行大字突出占用率，下行左右对齐温度功耗/已用提交
     private const double HighComputeWidthDip = 98.0;
-    private const double HighMemoryWidthDip = 106.0;
-    private const double HighNetworkWidthDip = 74.0;
+    private const double HighMemoryWidthDip = 104.0;
+    private const double HighNetworkWidthDip = 62.0;
 
-    // 样式 3（Compact 极简窄栏）：总宽压缩近半，72 DIP 保证 UHD770 徽标完整不截断
-    private const double CompactComputeWidthDip = 72.0;
-    private const double CompactMemoryWidthDip = 68.0;
-    private const double CompactNetworkWidthDip = 62.0;
+    // 样式 3（Compact 极简窄栏）：紧凑适配托盘左侧，全线保持占用率在上主次一致
+    private const double CompactComputeWidthDip = 76.0;
+    private const double CompactMemoryWidthDip = 76.0;
+    private const double CompactNetworkWidthDip = 50.0;
 
     private static readonly FontFamily UiFont = new("Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI");
 
@@ -88,6 +89,8 @@ internal sealed class TaskbarBarRenderer
         public Border? BadgeBorder { get; init; }
         public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
+        public required Run LoadValueRun { get; init; }
+        public required Run LoadUnitRun { get; init; }
         public required Run TempValueRun { get; init; }
         public required Run TempUnitRun { get; init; }
         public required Run PowerValueRun { get; init; }
@@ -96,11 +99,11 @@ internal sealed class TaskbarBarRenderer
         public Run? ClockUnitRun { get; init; }
         public Border? LoadTrack { get; init; }
         public Border? LoadFill { get; init; }
-        public required Run LoadValueRun { get; init; }
-        public required Run LoadUnitRun { get; init; }
+        public double ActiveLoadFontSize { get; init; }
+        public double SleepLabelFontSize { get; init; }
         public double ActiveTempFontSize { get; init; }
-        public double SleepTempFontSize { get; init; }
-        public string TempUnitSymbol { get; init; } = "°C";
+        public FontWeight ActiveTempWeight { get; init; } = FontWeights.Bold;
+        public bool TempIsPrimaryRow { get; init; } = true;
     }
 
     private sealed class MemorySlotView
@@ -108,11 +111,12 @@ internal sealed class TaskbarBarRenderer
         public Border? BadgeBorder { get; init; }
         public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
-        public required Run UsedValueRun { get; init; }
-        public required Run UsedUnitRun { get; init; }
         public required Run PctValueRun { get; init; }
         public required Run PctUnitRun { get; init; }
-        public required Run CommitPrefixRun { get; init; }
+        public required Run UsedValueRun { get; init; }
+        public required Run UsedUnitRun { get; init; }
+        public TextBlock? CommitLabelBlock { get; init; }
+        public Run? CommitPrefixRun { get; init; }
         public required Run CommitValueRun { get; init; }
         public required Run CommitUnitRun { get; init; }
         public Border? TrackBorder { get; init; }
@@ -123,12 +127,11 @@ internal sealed class TaskbarBarRenderer
     private sealed class NetworkSlotView
     {
         public required TextBlock DownArrow { get; init; }
-        public required Run DownValueRun { get; init; }
-        public required Run DownUnitRun { get; init; }
+        public required TextBlock DownValueText { get; init; }
+        public required TextBlock DownUnitText { get; init; }
         public required TextBlock UpArrow { get; init; }
-        public required Run UpValueRun { get; init; }
-        public required Run UpUnitRun { get; init; }
-        public bool IncludeSpaceBeforeUnit { get; init; } = true;
+        public required TextBlock UpValueText { get; init; }
+        public required TextBlock UpUnitText { get; init; }
     }
 
     public TaskbarBarRenderer(AppConfig config)
@@ -666,17 +669,19 @@ internal sealed class TaskbarBarRenderer
 
     private (FrameworkElement Panel, ComputeSlotView View) BuildStandardComputeSlot()
     {
+        // 方案 A 统一三列严对齐网格：上下两行共用完全相同的 [44 | 36 | 40] 列轨，
+        // 徽标与等宽 44px 进度条上下直落，第一指标占用率与温度同字号居顶行、频率与功耗居底行
         var slot = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Width = StdComputeWidthDip,
+            Width = StdSlotWidthDip,
             VerticalAlignment = VerticalAlignment.Center
         };
 
         var topRow = new Grid { Height = 16 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(37) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(37) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol0Dip) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol1Dip) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol2Dip) });
 
         var badgeText = new TextBlock
         {
@@ -689,32 +694,30 @@ internal sealed class TaskbarBarRenderer
         };
         var badgeBorder = new Border
         {
-            Width = 44,
+            Width = StdCol0Dip,
             Height = 15,
             CornerRadius = new CornerRadius(3),
             Padding = new Thickness(2, 0, 2, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(tempBlock, 1);
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(loadBlock, 1);
 
-        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(powerBlock, 2);
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(tempBlock, 2);
 
         topRow.Children.Add(badgeBorder);
+        topRow.Children.Add(loadBlock);
         topRow.Children.Add(tempBlock);
-        topRow.Children.Add(powerBlock);
 
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(33) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(55) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
-
-        var (clockBlock, clockVal, clockUnit) = CreateDualRunMetric(10, FontWeights.Medium, 9, FontWeights.Normal, TextAlignment.Left);
-        Grid.SetColumn(clockBlock, 0);
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol0Dip) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol1Dip) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol2Dip) });
 
         var loadFill = new Border
         {
@@ -725,23 +728,26 @@ internal sealed class TaskbarBarRenderer
         };
         var loadTrack = new Border
         {
-            Width = StdComputeBarDip,
+            Width = StdBarWidthDip,
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
-            HorizontalAlignment = HorizontalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             ClipToBounds = true,
             Child = loadFill
         };
-        Grid.SetColumn(loadTrack, 1);
+        Grid.SetColumn(loadTrack, 0);
 
-        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(10, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(loadBlock, 2);
+        var (clockBlock, clockVal, clockUnit) = CreateDualRunMetric(10, FontWeights.Medium, 8.5, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(clockBlock, 1);
 
-        bottomRow.Children.Add(clockBlock);
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(10, FontWeights.Medium, 8.5, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(powerBlock, 2);
+
         bottomRow.Children.Add(loadTrack);
-        bottomRow.Children.Add(loadBlock);
+        bottomRow.Children.Add(clockBlock);
+        bottomRow.Children.Add(powerBlock);
 
         slot.Children.Add(topRow);
         slot.Children.Add(bottomRow);
@@ -750,19 +756,21 @@ internal sealed class TaskbarBarRenderer
         {
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
-            TempValueRun = tempVal,
-            TempUnitRun = tempUnit,
-            PowerValueRun = powerVal,
-            PowerUnitRun = powerUnit,
-            ClockValueRun = clockVal,
-            ClockUnitRun = clockUnit,
-            LoadTrack = loadTrack,
-            LoadFill = loadFill,
             LoadValueRun = loadVal,
             LoadUnitRun = loadUnit,
-            ActiveTempFontSize = 12,
-            SleepTempFontSize = 10,
-            TempUnitSymbol = "°C"
+            TempValueRun = tempVal,
+            TempUnitRun = tempUnit,
+            ClockValueRun = clockVal,
+            ClockUnitRun = clockUnit,
+            PowerValueRun = powerVal,
+            PowerUnitRun = powerUnit,
+            LoadTrack = loadTrack,
+            LoadFill = loadFill,
+            ActiveLoadFontSize = 11.5,
+            SleepLabelFontSize = 10,
+            ActiveTempFontSize = 11.5,
+            ActiveTempWeight = FontWeights.Bold,
+            TempIsPrimaryRow = true
         });
     }
 
@@ -813,24 +821,24 @@ internal sealed class TaskbarBarRenderer
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(13, FontWeights.Bold, 10, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(tempBlock, 1);
-
-        topRow.Children.Add(badgeBorder);
-        topRow.Children.Add(tempBlock);
-
-        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
-
-        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Left);
-        Grid.SetColumn(powerBlock, 0);
-
-        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(13, FontWeights.Bold, 9.5, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(loadBlock, 1);
 
+        topRow.Children.Add(badgeBorder);
+        topRow.Children.Add(loadBlock);
+
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(45) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(45) });
+
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(11, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Left);
+        Grid.SetColumn(tempBlock, 0);
+
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 8.5, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(powerBlock, 1);
+
+        bottomRow.Children.Add(tempBlock);
         bottomRow.Children.Add(powerBlock);
-        bottomRow.Children.Add(loadBlock);
 
         rows.Children.Add(topRow);
         rows.Children.Add(bottomRow);
@@ -843,15 +851,17 @@ internal sealed class TaskbarBarRenderer
             BadgeBorder = badgeBorder,
             AccentBar = accentBar,
             BadgeText = badgeText,
+            LoadValueRun = loadVal,
+            LoadUnitRun = loadUnit,
             TempValueRun = tempVal,
             TempUnitRun = tempUnit,
             PowerValueRun = powerVal,
             PowerUnitRun = powerUnit,
-            LoadValueRun = loadVal,
-            LoadUnitRun = loadUnit,
-            ActiveTempFontSize = 13,
-            SleepTempFontSize = 11,
-            TempUnitSymbol = "°C"
+            ActiveLoadFontSize = 13,
+            SleepLabelFontSize = 11,
+            ActiveTempFontSize = 11,
+            ActiveTempWeight = FontWeights.Bold,
+            TempIsPrimaryRow = false
         });
     }
 
@@ -866,7 +876,7 @@ internal sealed class TaskbarBarRenderer
 
         var topRow = new Grid { Height = 16 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
 
         var badgeText = new TextBlock
         {
@@ -888,24 +898,24 @@ internal sealed class TaskbarBarRenderer
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(tempBlock, 1);
-
-        topRow.Children.Add(badgeBorder);
-        topRow.Children.Add(tempBlock);
-
-        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
-
-        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(10, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Left);
-        Grid.SetColumn(powerBlock, 0);
-
-        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(10, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(loadBlock, 1);
 
+        topRow.Children.Add(badgeBorder);
+        topRow.Children.Add(loadBlock);
+
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(38) });
+
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(10, FontWeights.SemiBold, 8, FontWeights.Medium, TextAlignment.Left);
+        Grid.SetColumn(tempBlock, 0);
+
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(10, FontWeights.SemiBold, 8, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(powerBlock, 1);
+
+        bottomRow.Children.Add(tempBlock);
         bottomRow.Children.Add(powerBlock);
-        bottomRow.Children.Add(loadBlock);
 
         slot.Children.Add(topRow);
         slot.Children.Add(bottomRow);
@@ -914,15 +924,17 @@ internal sealed class TaskbarBarRenderer
         {
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
+            LoadValueRun = loadVal,
+            LoadUnitRun = loadUnit,
             TempValueRun = tempVal,
             TempUnitRun = tempUnit,
             PowerValueRun = powerVal,
             PowerUnitRun = powerUnit,
-            LoadValueRun = loadVal,
-            LoadUnitRun = loadUnit,
-            ActiveTempFontSize = 12,
-            SleepTempFontSize = 9,
-            TempUnitSymbol = "°"
+            ActiveLoadFontSize = 11.5,
+            SleepLabelFontSize = 9.5,
+            ActiveTempFontSize = 10,
+            ActiveTempWeight = FontWeights.SemiBold,
+            TempIsPrimaryRow = false
         });
     }
 
@@ -936,17 +948,19 @@ internal sealed class TaskbarBarRenderer
 
     private (FrameworkElement Panel, MemorySlotView View) BuildStandardMemorySlot()
     {
+        // 与 Compute 槽共享完全一致的 [44 | 36 | 40] 三列网格：
+        // 顶行 [RAM 44px | 占用% | 实占G]，底行 [44px 双层进度条 | 提交标签 | 提交G]
         var slot = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Width = StdMemoryWidthDip,
+            Width = StdSlotWidthDip,
             VerticalAlignment = VerticalAlignment.Center
         };
 
         var topRow = new Grid { Height = 16 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol0Dip) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol1Dip) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol2Dip) });
 
         var badgeText = new TextBlock
         {
@@ -959,30 +973,29 @@ internal sealed class TaskbarBarRenderer
         };
         var badgeBorder = new Border
         {
-            Width = 36,
+            Width = StdCol0Dip,
             Height = 15,
             CornerRadius = new CornerRadius(3),
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(usedBlock, 1);
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(pctBlock, 1);
 
-        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(pctBlock, 2);
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
+        Grid.SetColumn(usedBlock, 2);
 
         topRow.Children.Add(badgeBorder);
-        topRow.Children.Add(usedBlock);
         topRow.Children.Add(pctBlock);
+        topRow.Children.Add(usedBlock);
 
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
-
-        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交 ", 10, FontWeights.Medium, 9);
-        Grid.SetColumn(commitBlock, 0);
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol0Dip) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol1Dip) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(StdCol2Dip) });
 
         var commitFill = new Border
         {
@@ -1004,19 +1017,34 @@ internal sealed class TaskbarBarRenderer
 
         var trackBorder = new Border
         {
-            Width = StdMemoryBarDip,
+            Width = StdBarWidthDip,
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
-            HorizontalAlignment = HorizontalAlignment.Right,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             ClipToBounds = true,
             Child = barHost
         };
-        Grid.SetColumn(trackBorder, 1);
+        Grid.SetColumn(trackBorder, 0);
 
-        bottomRow.Children.Add(commitBlock);
+        var commitLabelBlock = new TextBlock
+        {
+            Text = "提交",
+            FontFamily = UiFont,
+            FontSize = 9.5,
+            FontWeight = FontWeights.Normal,
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(commitLabelBlock, 1);
+
+        var (commitBlock, commitVal, commitUnit) = CreateDualRunMetric(10, FontWeights.Medium, 8.5, FontWeights.Normal, TextAlignment.Right);
+        Grid.SetColumn(commitBlock, 2);
+
         bottomRow.Children.Add(trackBorder);
+        bottomRow.Children.Add(commitLabelBlock);
+        bottomRow.Children.Add(commitBlock);
 
         slot.Children.Add(topRow);
         slot.Children.Add(bottomRow);
@@ -1025,11 +1053,11 @@ internal sealed class TaskbarBarRenderer
         {
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
-            UsedValueRun = usedVal,
-            UsedUnitRun = usedUnit,
             PctValueRun = pctVal,
             PctUnitRun = pctUnit,
-            CommitPrefixRun = commitPrefix,
+            UsedValueRun = usedVal,
+            UsedUnitRun = usedUnit,
+            CommitLabelBlock = commitLabelBlock,
             CommitValueRun = commitVal,
             CommitUnitRun = commitUnit,
             TrackBorder = trackBorder,
@@ -1046,7 +1074,7 @@ internal sealed class TaskbarBarRenderer
             VerticalAlignment = VerticalAlignment.Center
         };
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(98) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(96) });
 
         var accentBar = new Border
         {
@@ -1062,8 +1090,8 @@ internal sealed class TaskbarBarRenderer
         Grid.SetColumn(rows, 1);
 
         var topRow = new Grid { Height = 17 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
 
         var badgeText = new TextBlock
         {
@@ -1084,24 +1112,24 @@ internal sealed class TaskbarBarRenderer
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(13, FontWeights.Bold, 10, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(usedBlock, 1);
-
-        topRow.Children.Add(badgeBorder);
-        topRow.Children.Add(usedBlock);
-
-        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
-
-        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交 ", 10, FontWeights.SemiBold, 9);
-        Grid.SetColumn(commitBlock, 0);
-
-        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11, FontWeights.Bold, 9, FontWeights.Normal, TextAlignment.Right);
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(13, FontWeights.Bold, 9.5, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(pctBlock, 1);
 
+        topRow.Children.Add(badgeBorder);
+        topRow.Children.Add(pctBlock);
+
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50) });
+
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(11, FontWeights.Bold, 8.5, FontWeights.Normal, TextAlignment.Left);
+        Grid.SetColumn(usedBlock, 0);
+
+        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交 ", 10, FontWeights.SemiBold, 8.5, TextAlignment.Right);
+        Grid.SetColumn(commitBlock, 1);
+
+        bottomRow.Children.Add(usedBlock);
         bottomRow.Children.Add(commitBlock);
-        bottomRow.Children.Add(pctBlock);
 
         rows.Children.Add(topRow);
         rows.Children.Add(bottomRow);
@@ -1114,10 +1142,10 @@ internal sealed class TaskbarBarRenderer
             BadgeBorder = badgeBorder,
             AccentBar = accentBar,
             BadgeText = badgeText,
-            UsedValueRun = usedVal,
-            UsedUnitRun = usedUnit,
             PctValueRun = pctVal,
             PctUnitRun = pctUnit,
+            UsedValueRun = usedVal,
+            UsedUnitRun = usedUnit,
             CommitPrefixRun = commitPrefix,
             CommitValueRun = commitVal,
             CommitUnitRun = commitUnit
@@ -1134,7 +1162,7 @@ internal sealed class TaskbarBarRenderer
         };
 
         var topRow = new Grid { Height = 16 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(40) });
 
         var badgeText = new TextBlock
@@ -1149,31 +1177,31 @@ internal sealed class TaskbarBarRenderer
         {
             Height = 14,
             CornerRadius = new CornerRadius(2.5),
-            Padding = new Thickness(2.5, 0, 2.5, 0),
+            Padding = new Thickness(3, 0, 3, 0),
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
-        Grid.SetColumn(usedBlock, 1);
-
-        topRow.Children.Add(badgeBorder);
-        topRow.Children.Add(usedBlock);
-
-        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
-
-        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交", 9, FontWeights.SemiBold, 8);
-        Grid.SetColumn(commitBlock, 0);
-
-        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(10, FontWeights.Bold, 8, FontWeights.Normal, TextAlignment.Right);
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11.5, FontWeights.Bold, 8.5, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(pctBlock, 1);
 
+        topRow.Children.Add(badgeBorder);
+        topRow.Children.Add(pctBlock);
+
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(10, FontWeights.SemiBold, 8, FontWeights.Normal, TextAlignment.Left);
+        Grid.SetColumn(usedBlock, 0);
+
+        var (commitBlock, commitPrefix, commitVal, commitUnit) = CreateCommitMetric("交", 9.5, FontWeights.Medium, 8, TextAlignment.Right);
+        Grid.SetColumn(commitBlock, 1);
+
+        bottomRow.Children.Add(usedBlock);
         bottomRow.Children.Add(commitBlock);
-        bottomRow.Children.Add(pctBlock);
 
         slot.Children.Add(topRow);
         slot.Children.Add(bottomRow);
@@ -1182,10 +1210,10 @@ internal sealed class TaskbarBarRenderer
         {
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
-            UsedValueRun = usedVal,
-            UsedUnitRun = usedUnit,
             PctValueRun = pctVal,
             PctUnitRun = pctUnit,
+            UsedValueRun = usedVal,
+            UsedUnitRun = usedUnit,
             CommitPrefixRun = commitPrefix,
             CommitValueRun = commitVal,
             CommitUnitRun = commitUnit
@@ -1194,17 +1222,14 @@ internal sealed class TaskbarBarRenderer
 
     private static (FrameworkElement Panel, NetworkSlotView View) BuildNetworkSlot(TaskbarBarStyle style)
     {
-        double width = style switch
-        {
-            TaskbarBarStyle.HighContrast => HighNetworkWidthDip,
-            TaskbarBarStyle.Compact => CompactNetworkWidthDip,
-            _ => StdNetworkWidthDip
-        };
-        double arrowCol = style == TaskbarBarStyle.HighContrast ? 14 : style == TaskbarBarStyle.Compact ? 11 : 12;
-        double valueCol = width - arrowCol;
-        double arrowFont = style == TaskbarBarStyle.HighContrast ? 11 : 10;
-        double valueFont = style == TaskbarBarStyle.HighContrast ? 12 : 11;
-        double unitFont = style == TaskbarBarStyle.Compact ? 8 : 9;
+        // 收紧三列 [箭头 | 数值右对齐 | 单位左对齐]：消除低速时箭头与数字之间的空洞，并保证上下行单位基线垂直齐平
+        (double width, double arrowCol, double valueCol, double unitCol, double arrowFont, double valueFont, double unitFont, double unitGapLeft) =
+            style switch
+            {
+                TaskbarBarStyle.HighContrast => (HighNetworkWidthDip, 12.0, 29.0, 21.0, 11.0, 12.0, 9.0, 2.0),
+                TaskbarBarStyle.Compact => (CompactNetworkWidthDip, 9.5, 23.0, 17.5, 9.5, 10.5, 8.0, 1.5),
+                _ => (StdNetworkWidthDip, 10.0, 26.0, 19.0, 10.0, 11.0, 8.5, 2.0)
+            };
         FontWeight valueWeight = style == TaskbarBarStyle.Standard ? FontWeights.SemiBold : FontWeights.Bold;
 
         var slot = new StackPanel
@@ -1214,43 +1239,54 @@ internal sealed class TaskbarBarRenderer
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        var downRow = new Grid { Height = 16 };
-        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
-        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
-
-        var downArrow = new TextBlock
+        (Grid Row, TextBlock Arrow, TextBlock ValueText, TextBlock UnitText) BuildRow(string arrowGlyph, double rowHeight, double topMargin)
         {
-            Text = "↓",
-            FontFamily = UiFont,
-            FontSize = arrowFont,
-            FontWeight = FontWeights.Bold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(downArrow, 0);
+            var row = new Grid { Height = rowHeight, Margin = new Thickness(0, topMargin, 0, 0) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(unitCol) });
 
-        var (downBlock, downVal, downUnit) = CreateDualRunMetric(valueFont, valueWeight, unitFont, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(downBlock, 1);
-        downRow.Children.Add(downArrow);
-        downRow.Children.Add(downBlock);
+            var arrow = new TextBlock
+            {
+                Text = arrowGlyph,
+                FontFamily = UiFont,
+                FontSize = arrowFont,
+                FontWeight = FontWeights.Bold,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(arrow, 0);
 
-        var upRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
-        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
-        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
+            var valueText = new TextBlock
+            {
+                FontFamily = UiFont,
+                FontSize = valueFont,
+                FontWeight = valueWeight,
+                TextAlignment = TextAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Typography.SetNumeralAlignment(valueText, FontNumeralAlignment.Tabular);
+            Grid.SetColumn(valueText, 1);
 
-        var upArrow = new TextBlock
-        {
-            Text = "↑",
-            FontFamily = UiFont,
-            FontSize = arrowFont,
-            FontWeight = FontWeights.Bold,
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        Grid.SetColumn(upArrow, 0);
+            // 独立列的小字号单位加 1.5 DIP 顶部微调，与左侧大字号数值底部基线齐平
+            var unitText = new TextBlock
+            {
+                FontFamily = UiFont,
+                FontSize = unitFont,
+                FontWeight = FontWeights.Normal,
+                TextAlignment = TextAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(unitGapLeft, 1.5, 0, 0)
+            };
+            Grid.SetColumn(unitText, 2);
 
-        var (upBlock, upVal, upUnit) = CreateDualRunMetric(valueFont, valueWeight, unitFont, FontWeights.Normal, TextAlignment.Right);
-        Grid.SetColumn(upBlock, 1);
-        upRow.Children.Add(upArrow);
-        upRow.Children.Add(upBlock);
+            row.Children.Add(arrow);
+            row.Children.Add(valueText);
+            row.Children.Add(unitText);
+            return (row, arrow, valueText, unitText);
+        }
+
+        var (downRow, downArrow, downVal, downUnit) = BuildRow("↓", rowHeight: 16, topMargin: 0);
+        var (upRow, upArrow, upVal, upUnit) = BuildRow("↑", rowHeight: 14, topMargin: 2);
 
         slot.Children.Add(downRow);
         slot.Children.Add(upRow);
@@ -1258,12 +1294,11 @@ internal sealed class TaskbarBarRenderer
         return (slot, new NetworkSlotView
         {
             DownArrow = downArrow,
-            DownValueRun = downVal,
-            DownUnitRun = downUnit,
+            DownValueText = downVal,
+            DownUnitText = downUnit,
             UpArrow = upArrow,
-            UpValueRun = upVal,
-            UpUnitRun = upUnit,
-            IncludeSpaceBeforeUnit = style != TaskbarBarStyle.Compact
+            UpValueText = upVal,
+            UpUnitText = upUnit
         });
     }
 
@@ -1292,7 +1327,8 @@ internal sealed class TaskbarBarRenderer
         string prefix,
         double valueSize,
         FontWeight valueWeight,
-        double auxSize)
+        double auxSize,
+        TextAlignment alignment = TextAlignment.Left)
     {
         var prefixRun = new Run { Text = prefix, FontSize = auxSize, FontWeight = FontWeights.Normal };
         var valueRun = new Run { FontSize = valueSize, FontWeight = valueWeight };
@@ -1300,7 +1336,7 @@ internal sealed class TaskbarBarRenderer
         var block = new TextBlock
         {
             FontFamily = UiFont,
-            TextAlignment = TextAlignment.Left,
+            TextAlignment = alignment,
             VerticalAlignment = VerticalAlignment.Center
         };
         Typography.SetNumeralAlignment(block, FontNumeralAlignment.Tabular);
@@ -1389,18 +1425,21 @@ internal sealed class TaskbarBarRenderer
         if (m.IsSleeping)
         {
             SetBorderBackground(view.AccentBar, accent.BarFill);
-            if (Math.Abs(view.TempValueRun.FontSize - view.SleepTempFontSize) > 0.1)
+            if (Math.Abs(view.LoadValueRun.FontSize - view.SleepLabelFontSize) > 0.1)
             {
-                view.TempValueRun.FontSize = view.SleepTempFontSize;
+                view.LoadValueRun.FontSize = view.SleepLabelFontSize;
                 _isDirty = true;
             }
-            if (view.TempValueRun.FontWeight != FontWeights.Medium)
+            if (view.LoadValueRun.FontWeight != FontWeights.Medium)
             {
-                view.TempValueRun.FontWeight = FontWeights.Medium;
+                view.LoadValueRun.FontWeight = FontWeights.Medium;
                 _isDirty = true;
             }
-            SetRun(view.TempValueRun, "休眠", _palette.MutedText);
-            SetRun(view.TempUnitRun, string.Empty, _palette.UnitText);
+            SetRun(view.LoadValueRun, "休眠", _palette.MutedText);
+            SetRun(view.LoadUnitRun, string.Empty, _palette.UnitText);
+
+            SetRun(view.TempValueRun, "--", _palette.MutedText);
+            SetRun(view.TempUnitRun, "°C", _palette.UnitText);
 
             SetRun(view.PowerValueRun, "0", _palette.MutedText);
             SetRun(view.PowerUnitRun, "W", _palette.UnitText);
@@ -1415,9 +1454,6 @@ internal sealed class TaskbarBarRenderer
             {
                 SetBar(view.LoadFill, 0, accent.BarFill);
             }
-
-            SetRun(view.LoadValueRun, "0", _palette.MutedText);
-            SetRun(view.LoadUnitRun, "%", _palette.UnitText);
             return;
         }
 
@@ -1431,28 +1467,42 @@ internal sealed class TaskbarBarRenderer
 
         SetBorderBackground(view.AccentBar, statusAccent);
 
+        if (Math.Abs(view.LoadValueRun.FontSize - view.ActiveLoadFontSize) > 0.1)
+        {
+            view.LoadValueRun.FontSize = view.ActiveLoadFontSize;
+            _isDirty = true;
+        }
+        if (view.LoadValueRun.FontWeight != FontWeights.Bold)
+        {
+            view.LoadValueRun.FontWeight = FontWeights.Bold;
+            _isDirty = true;
+        }
+        SetRun(view.LoadValueRun, HardwareFormatter.FormatLoadValue(m.LoadPercent), m.LoadPercent.HasValue ? accent.PrimaryValueText : _palette.MutedText);
+        SetRun(view.LoadUnitRun, "%", _palette.UnitText);
+
         if (Math.Abs(view.TempValueRun.FontSize - view.ActiveTempFontSize) > 0.1)
         {
             view.TempValueRun.FontSize = view.ActiveTempFontSize;
             _isDirty = true;
         }
-        if (view.TempValueRun.FontWeight != FontWeights.Bold)
+        if (view.TempValueRun.FontWeight != view.ActiveTempWeight)
         {
-            view.TempValueRun.FontWeight = FontWeights.Bold;
+            view.TempValueRun.FontWeight = view.ActiveTempWeight;
             _isDirty = true;
         }
+        Brush normalTempBrush = view.TempIsPrimaryRow ? _palette.PrimaryText : _palette.SecondaryText;
         Brush tempBrush = m.TemperatureC.HasValue
             ? alert switch
             {
                 TemperatureAlertLevel.Danger => _palette.DangerText,
                 TemperatureAlertLevel.Warning => _palette.WarnText,
-                _ => accent.PrimaryValueText
+                _ => normalTempBrush
             }
             : _palette.MutedText;
         SetRun(view.TempValueRun, HardwareFormatter.FormatTemperatureValue(m.TemperatureC), tempBrush);
-        SetRun(view.TempUnitRun, view.TempUnitSymbol, _palette.UnitText);
+        SetRun(view.TempUnitRun, "°C", _palette.UnitText);
 
-        SetRun(view.PowerValueRun, HardwareFormatter.FormatPowerValue(m.PowerW), m.PowerW.HasValue ? _palette.PrimaryText : _palette.MutedText);
+        SetRun(view.PowerValueRun, HardwareFormatter.FormatPowerValue(m.PowerW), m.PowerW.HasValue ? _palette.SecondaryText : _palette.MutedText);
         SetRun(view.PowerUnitRun, "W", _palette.UnitText);
 
         if (view.ClockValueRun is not null && view.ClockUnitRun is not null)
@@ -1465,13 +1515,10 @@ internal sealed class TaskbarBarRenderer
         {
             float clampedLoad = m.LoadPercent.HasValue ? Math.Clamp(m.LoadPercent.Value, 0f, 100f) : 0f;
             double fillW = clampedLoad > 0.5f
-                ? Math.Max(3.0, Math.Round(StdComputeBarDip * (clampedLoad / 100.0)))
+                ? Math.Max(3.0, Math.Round(StdBarWidthDip * (clampedLoad / 100.0)))
                 : 0;
             SetBar(view.LoadFill, fillW, statusAccent);
         }
-
-        SetRun(view.LoadValueRun, HardwareFormatter.FormatLoadValue(m.LoadPercent), m.LoadPercent.HasValue ? _palette.PrimaryText : _palette.MutedText);
-        SetRun(view.LoadUnitRun, "%", _palette.UnitText);
     }
 
     private void UpdateMemorySlot(MemorySlotView view, MemoryMetrics mem)
@@ -1483,29 +1530,58 @@ internal sealed class TaskbarBarRenderer
 
         float physPct = Math.Clamp(mem.PhysicalUsedPercent, 0f, 100f);
         float commitPct = Math.Clamp(mem.CommitPercent, 0f, 100f);
-        bool highPressure = physPct >= 90f || commitPct >= 90f;
-        bool warnPressure = physPct >= 80f || commitPct >= 85f;
+        var pressure = HardwareFormatter.GetMemoryPressureLevel(physPct, commitPct);
 
-        Brush activeFill = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.BarFill;
+        Brush activeFill = pressure switch
+        {
+            MemoryPressureLevel.Danger => _palette.DangerText,
+            MemoryPressureLevel.Warning => _palette.WarnText,
+            _ => accent.BarFill
+        };
         SetBorderBackground(view.AccentBar, activeFill);
 
-        Brush usedBrush = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.PrimaryValueText;
+        Brush pctBrush = pressure switch
+        {
+            MemoryPressureLevel.Danger => _palette.DangerText,
+            MemoryPressureLevel.Warning => _palette.WarnText,
+            _ => accent.PrimaryValueText
+        };
+        Brush usedBrush = pressure switch
+        {
+            MemoryPressureLevel.Danger => _palette.DangerText,
+            MemoryPressureLevel.Warning => _palette.WarnText,
+            _ => _palette.PrimaryText
+        };
+        SetRun(view.PctValueRun, HardwareFormatter.FormatLoadValue(physPct), pctBrush);
+        SetRun(view.PctUnitRun, "%", _palette.UnitText);
+
         SetRun(view.UsedValueRun, HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes), usedBrush);
         SetRun(view.UsedUnitRun, "G", _palette.UnitText);
 
-        SetRun(view.PctValueRun, HardwareFormatter.FormatLoadValue(physPct), _palette.PrimaryText);
-        SetRun(view.PctUnitRun, "%", _palette.UnitText);
+        if (view.CommitLabelBlock is not null)
+        {
+            SetTextBlockForeground(view.CommitLabelBlock, _palette.UnitText);
+        }
+        if (view.CommitPrefixRun is not null)
+        {
+            SetRunForeground(view.CommitPrefixRun, _palette.UnitText);
+        }
 
-        SetRunForeground(view.CommitPrefixRun, _palette.UnitText);
-        SetRun(view.CommitValueRun, HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes), commitPct >= 85f ? _palette.WarnText : _palette.SecondaryText);
-        SetRunForeground(view.CommitUnitRun, _palette.UnitText);
+        Brush commitBrush = commitPct >= 95f ? _palette.DangerText
+            : commitPct >= 90f ? _palette.WarnText
+            : _palette.SecondaryText;
+        SetRun(view.CommitValueRun, HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes), commitBrush);
+        SetRun(view.CommitUnitRun, "G", _palette.UnitText);
 
         if (view.CommitFill is not null && view.PhysicalFill is not null)
         {
-            double commitW = commitPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (commitPct / 100.0))) : 0;
-            SetBar(view.CommitFill, commitW, highPressure ? _palette.DangerText : accent.BarSubtleFill);
+            Brush commitBarBrush = commitPct >= 95f ? _palette.DangerText
+                : commitPct >= 90f ? _palette.WarnText
+                : accent.BarSubtleFill;
+            double commitW = commitPct > 0.5f ? Math.Max(3.0, Math.Round(StdBarWidthDip * (commitPct / 100.0))) : 0;
+            SetBar(view.CommitFill, commitW, commitBarBrush);
 
-            double physW = physPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (physPct / 100.0))) : 0;
+            double physW = physPct > 0.5f ? Math.Max(3.0, Math.Round(StdBarWidthDip * (physPct / 100.0))) : 0;
             SetBar(view.PhysicalFill, physW, activeFill);
         }
     }
@@ -1514,7 +1590,6 @@ internal sealed class TaskbarBarRenderer
     {
         var (downVal, downUnit) = HardwareFormatter.FormatNetworkSpeedParts(net.DownloadBytesPerSec);
         var (upVal, upUnit) = HardwareFormatter.FormatNetworkSpeedParts(net.UploadBytesPerSec);
-        string sp = view.IncludeSpaceBeforeUnit ? " " : string.Empty;
 
         bool downActive = net.DownloadBytesPerSec >= 1024;
         bool upActive = net.UploadBytesPerSec >= 1024;
@@ -1523,14 +1598,14 @@ internal sealed class TaskbarBarRenderer
         Brush downValBrush = downActive
             ? (_palette.ColoredNetNumbers ? _palette.NetDownAccent : _palette.PrimaryText)
             : _palette.MutedText;
-        SetRun(view.DownValueRun, downVal, downValBrush);
-        SetRun(view.DownUnitRun, sp + downUnit, _palette.UnitText);
+        SetTextBlock(view.DownValueText, downVal, downValBrush);
+        SetTextBlock(view.DownUnitText, downUnit, _palette.UnitText);
 
         SetTextBlockForeground(view.UpArrow, upActive ? _palette.NetUpAccent : _palette.MutedText);
         Brush upValBrush = upActive
             ? (_palette.ColoredNetNumbers ? _palette.NetUpAccent : _palette.PrimaryText)
             : _palette.MutedText;
-        SetRun(view.UpValueRun, upVal, upValBrush);
-        SetRun(view.UpUnitRun, sp + upUnit, _palette.UnitText);
+        SetTextBlock(view.UpValueText, upVal, upValBrush);
+        SetTextBlock(view.UpUnitText, upUnit, _palette.UnitText);
     }
 }
