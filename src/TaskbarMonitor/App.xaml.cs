@@ -35,6 +35,8 @@ public partial class App : Application
     private CancellationTokenSource? _pollingCts;
     private HardwareSnapshot? _latestSnapshot;
     private volatile bool _isDetailOpen;
+    // 缓存开机自启状态，避免每次右键弹出菜单在 UI 线程同步拉起 schtasks.exe 导致严重卡顿
+    private volatile bool _isStartupEnabled;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -77,6 +79,7 @@ public partial class App : Application
 
         _pollingCts = new CancellationTokenSource();
         StartActivateSignalListener(_pollingCts.Token);
+        _ = Task.Run(() => _isStartupEnabled = StartupManager.IsEnabled(), _pollingCts.Token);
         _ = RunPollingLoopAsync(_pollingCts.Token);
     }
 
@@ -153,7 +156,8 @@ public partial class App : Application
 
     private void OnTaskbarZOrderPossiblyChanged()
     {
-        Dispatcher.BeginInvoke(() => _overlayWindow.HandleTaskbarZOrderSignal(), DispatcherPriority.Send);
+        // 使用 Normal 优先级，绝不用 Send 抢占用户输入队列
+        Dispatcher.BeginInvoke(() => _overlayWindow.HandleTaskbarZOrderSignal(), DispatcherPriority.Normal);
     }
 
     private void ToggleDetailPopover()
@@ -400,13 +404,21 @@ public partial class App : Application
 
         menu.AddItem("开机静默自启", () =>
         {
-            bool target = !StartupManager.IsEnabled();
-            if (!StartupManager.SetEnabled(target, out string err))
+            bool target = !_isStartupEnabled;
+            _ = Task.Run(() =>
             {
-                MessageBox.Show($"设置开机自启失败：{err}", "TaskbarMonitor",
-                    MessageBoxButton.OK, MessageBoxImage.Warning);
-            }
-        }, isChecked: StartupManager.IsEnabled());
+                if (StartupManager.SetEnabled(target, out string err))
+                {
+                    _isStartupEnabled = target;
+                }
+                else
+                {
+                    Dispatcher.BeginInvoke(() =>
+                        MessageBox.Show($"设置开机自启失败：{err}", "TaskbarMonitor",
+                            MessageBoxButton.OK, MessageBoxImage.Warning));
+                }
+            });
+        }, isChecked: _isStartupEnabled);
 
         menu.AddSeparator();
 

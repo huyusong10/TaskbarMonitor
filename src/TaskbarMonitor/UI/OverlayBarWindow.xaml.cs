@@ -19,15 +19,17 @@ namespace TaskbarMonitor.UI;
 
 public partial class OverlayBarWindow : Window
 {
-    // 严格等宽紧凑规格：
-    // CPU / GPU 槽固定 114 DIP（第一行 42+36+36，第二行 32+54+28），活跃与休眠切换 0 像素宽变；
-    // RAM 槽固定 118 DIP（第一行 34+50+34，第二行 58+60）；
-    // NET 槽固定 66 DIP（两行 12+54）。
-    private const double ComputeSlotWidthDip = 114.0;
-    private const double ComputeBarTrackDip = 48.0;
-    private const double MemorySlotWidthDip = 118.0;
+    private const int WM_LBUTTONUP = 0x0202;
+
+    // 严格等宽紧凑规格（全部使用整数像素字号 12/11/10/9 对齐 96 DPI 物理像素网格）：
+    // CPU / GPU 槽固定 118 DIP（第一行 44+37+37，第二行 33+55+30），活跃与休眠切换 0 像素宽变；
+    // RAM 槽固定 122 DIP（第一行 36+52+34，第二行 62+60）；
+    // NET 槽固定 68 DIP（两行 12+56）。
+    private const double ComputeSlotWidthDip = 118.0;
+    private const double ComputeBarTrackDip = 49.0;
+    private const double MemorySlotWidthDip = 122.0;
     private const double MemoryBarTrackDip = 56.0;
-    private const double NetworkSlotWidthDip = 66.0;
+    private const double NetworkSlotWidthDip = 68.0;
 
     private readonly AppConfig _config;
     private readonly Action<System.Drawing.Point> _showContextMenu;
@@ -40,9 +42,8 @@ public partial class OverlayBarWindow : Window
     private uint _taskbarCreatedMsgId;
     private TaskbarTracker.MonitorTaskbarInfo? _currentTaskbar;
     private bool _isLightTheme;
-    private bool _isMouseHovered;
-    private bool _isPointerDown;
-    private bool _hasDragged;
+    private bool _isDraggingUnlocked;
+    private bool _hasDraggedUnlocked;
     private System.Drawing.Point _dragStartCursorPx;
     private double _dragStartOffsetDip;
 
@@ -62,10 +63,7 @@ public partial class OverlayBarWindow : Window
 
     private readonly record struct ThemePalette(
         Brush DockBackground,
-        Brush DockHoverBackground,
         Brush DockBorderBrush,
-        Brush DockHoverBorderBrush,
-        Brush TopHighlightBrush,
         Brush PrimaryText,
         Brush SecondaryText,
         Brush UnitText,
@@ -83,88 +81,82 @@ public partial class OverlayBarWindow : Window
         AccentPair SleepAccent)
     {
         public static readonly ThemePalette Light = new(
-            // 约 32%~38% 通透柔白玻璃底，让 Win11 云母任务栏自然透出，告别生硬贴纸感
-            DockBackground: CreateVerticalGradient(0x52, 0xFF, 0xFF, 0xFF, 0x62, 0xF3, 0xF7, 0xFD),
-            DockHoverBackground: CreateVerticalGradient(0x8A, 0xFF, 0xFF, 0xFF, 0x98, 0xF4, 0xF8, 0xFE),
-            DockBorderBrush: CreateBrush(0x14, 0x0F, 0x17, 0x2A),
-            DockHoverBorderBrush: CreateBrush(0x24, 0x0F, 0x17, 0x2A),
-            TopHighlightBrush: CreateBrush(0x66, 0xFF, 0xFF, 0xFF),
-            PrimaryText: CreateBrush(0xFF, 0x0F, 0x17, 0x2A),
-            SecondaryText: CreateBrush(0xFF, 0x3F, 0x4E, 0x63),
-            UnitText: CreateBrush(0xFF, 0x5B, 0x6B, 0x82),
-            MutedText: CreateBrush(0xFF, 0x6B, 0x79, 0x8E),
-            SeparatorBrush: CreateBrush(0x16, 0x0F, 0x17, 0x2A),
-            TrackBackground: CreateBrush(0x1A, 0x0F, 0x17, 0x2A),
+            // 高不透明度（约 88%）同色系冷蓝白底：色相贴合 Win11 浅色任务栏不刺白，同时保证分层窗文字锐利不发虚
+            DockBackground: CreateVerticalGradient(0xDE, 0xEC, 0xF2, 0xFA, 0xE6, 0xE3, 0xEC, 0xF7),
+            DockBorderBrush: CreateBrush(0x1B, 0x0F, 0x17, 0x2A),
+            PrimaryText: CreateBrush(0xFF, 0x0B, 0x12, 0x20),
+            SecondaryText: CreateBrush(0xFF, 0x33, 0x41, 0x55),
+            UnitText: CreateBrush(0xFF, 0x4B, 0x5A, 0x70),
+            MutedText: CreateBrush(0xFF, 0x5E, 0x6D, 0x82),
+            SeparatorBrush: CreateBrush(0x1B, 0x0F, 0x17, 0x2A),
+            TrackBackground: CreateBrush(0x1E, 0x0F, 0x17, 0x2A),
             WarnText: CreateBrush(0xFF, 0xC8, 0x5A, 0x00),
             DangerText: CreateBrush(0xFF, 0xCC, 0x1C, 0x24),
             NetDownAccent: CreateBrush(0xFF, 0x0E, 0x8A, 0x45),
             NetUpAccent: CreateBrush(0xFF, 0xC8, 0x62, 0x0A),
             CpuAccent: new AccentPair(
-                CreateBrush(0x1E, 0x25, 0x63, 0xEB),
+                CreateBrush(0x22, 0x25, 0x63, 0xEB),
                 CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
                 CreateBrush(0xFF, 0x25, 0x63, 0xEB),
-                CreateBrush(0x45, 0x25, 0x63, 0xEB)),
+                CreateBrush(0x4D, 0x25, 0x63, 0xEB)),
             MemoryAccent: new AccentPair(
-                CreateBrush(0x1D, 0x7C, 0x3A, 0xED),
+                CreateBrush(0x20, 0x7C, 0x3A, 0xED),
                 CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
                 CreateBrush(0xFF, 0x7C, 0x3A, 0xED),
-                CreateBrush(0x52, 0x7C, 0x3A, 0xED)),
+                CreateBrush(0x55, 0x7C, 0x3A, 0xED)),
             IntelGpuAccent: new AccentPair(
-                CreateBrush(0x1E, 0x02, 0x84, 0xC7),
+                CreateBrush(0x22, 0x02, 0x84, 0xC7),
                 CreateBrush(0xFF, 0x03, 0x69, 0xA1),
                 CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0x45, 0x02, 0x84, 0xC7)),
+                CreateBrush(0x4D, 0x02, 0x84, 0xC7)),
             DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x1E, 0x16, 0xA3, 0x4A),
+                CreateBrush(0x22, 0x16, 0xA3, 0x4A),
                 CreateBrush(0xFF, 0x15, 0x80, 0x3D),
                 CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0x45, 0x16, 0xA3, 0x4A)),
+                CreateBrush(0x4D, 0x16, 0xA3, 0x4A)),
             SleepAccent: new AccentPair(
-                CreateBrush(0x12, 0x0F, 0x17, 0x2A),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B),
+                CreateBrush(0x16, 0x0F, 0x17, 0x2A),
+                CreateBrush(0xFF, 0x56, 0x65, 0x7A),
                 CreateBrush(0x00, 0x00, 0x00, 0x00),
                 CreateBrush(0x00, 0x00, 0x00, 0x00)));
 
         public static readonly ThemePalette Dark = new(
-            // 约 7%~11% 烟熏微光通透底，贴合 Win11 深色任务栏
-            DockBackground: CreateVerticalGradient(0x14, 0xFF, 0xFF, 0xFF, 0x1C, 0xFF, 0xFF, 0xFF),
-            DockHoverBackground: CreateVerticalGradient(0x22, 0xFF, 0xFF, 0xFF, 0x2B, 0xFF, 0xFF, 0xFF),
-            DockBorderBrush: CreateBrush(0x18, 0xFF, 0xFF, 0xFF),
-            DockHoverBorderBrush: CreateBrush(0x2E, 0xFF, 0xFF, 0xFF),
-            TopHighlightBrush: CreateBrush(0x16, 0xFF, 0xFF, 0xFF),
-            PrimaryText: CreateBrush(0xFF, 0xF8, 0xFA, 0xFC),
-            SecondaryText: CreateBrush(0xFF, 0xB4, 0xC2, 0xD6),
-            UnitText: CreateBrush(0xFF, 0x83, 0x94, 0xAD),
-            MutedText: CreateBrush(0xFF, 0x87, 0x96, 0xAC),
-            SeparatorBrush: CreateBrush(0x1A, 0xFF, 0xFF, 0xFF),
-            TrackBackground: CreateBrush(0x1E, 0xFF, 0xFF, 0xFF),
+            // 高不透明度同色系深灰蓝底：贴合 Win11 深色任务栏，文字边缘清锐
+            DockBackground: CreateVerticalGradient(0xDF, 0x21, 0x27, 0x32, 0xE8, 0x1B, 0x20, 0x29),
+            DockBorderBrush: CreateBrush(0x1F, 0xFF, 0xFF, 0xFF),
+            PrimaryText: CreateBrush(0xFF, 0xFA, 0xFC, 0xFF),
+            SecondaryText: CreateBrush(0xFF, 0xC0, 0xCC, 0xDE),
+            UnitText: CreateBrush(0xFF, 0x90, 0xA0, 0xB8),
+            MutedText: CreateBrush(0xFF, 0x90, 0xA0, 0xB6),
+            SeparatorBrush: CreateBrush(0x1E, 0xFF, 0xFF, 0xFF),
+            TrackBackground: CreateBrush(0x22, 0xFF, 0xFF, 0xFF),
             WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
             DangerText: CreateBrush(0xFF, 0xFF, 0x6B, 0x6B),
             NetDownAccent: CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
             NetUpAccent: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
             CpuAccent: new AccentPair(
-                CreateBrush(0x30, 0x3B, 0x82, 0xF6),
-                CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
+                CreateBrush(0x34, 0x3B, 0x82, 0xF6),
+                CreateBrush(0xFF, 0x72, 0xB1, 0xFF),
                 CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
                 CreateBrush(0x55, 0x60, 0xA5, 0xFA)),
             MemoryAccent: new AccentPair(
-                CreateBrush(0x30, 0x8B, 0x5C, 0xF6),
-                CreateBrush(0xFF, 0xC4, 0xB5, 0xFD),
+                CreateBrush(0x34, 0x8B, 0x5C, 0xF6),
+                CreateBrush(0xFF, 0xC8, 0xBA, 0xFE),
                 CreateBrush(0xFF, 0xA7, 0x8B, 0xFA),
                 CreateBrush(0x5A, 0xA7, 0x8B, 0xFA)),
             IntelGpuAccent: new AccentPair(
-                CreateBrush(0x30, 0x0E, 0xA5, 0xE9),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
+                CreateBrush(0x34, 0x0E, 0xA5, 0xE9),
+                CreateBrush(0xFF, 0x52, 0xC7, 0xFC),
                 CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
                 CreateBrush(0x55, 0x38, 0xBD, 0xF8)),
             DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x30, 0x22, 0xC5, 0x5E),
-                CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
+                CreateBrush(0x34, 0x22, 0xC5, 0x5E),
+                CreateBrush(0xFF, 0x5E, 0xE5, 0x8F),
                 CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
                 CreateBrush(0x55, 0x4A, 0xDE, 0x80)),
             SleepAccent: new AccentPair(
-                CreateBrush(0x14, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x8C, 0x9A, 0xAE),
+                CreateBrush(0x18, 0xFF, 0xFF, 0xFF),
+                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
                 CreateBrush(0x00, 0x00, 0x00, 0x00),
                 CreateBrush(0x00, 0x00, 0x00, 0x00)));
 
@@ -273,7 +265,6 @@ public partial class OverlayBarWindow : Window
         SourceInitialized += OnSourceInitialized;
         SizeChanged += (_, _) =>
         {
-            // 靠右停靠模式下宽度变化（如增减显示项）时立即重算右锚点，紧贴托盘左缘不漂移
             if (_currentTaskbar is not null && Visibility == Visibility.Visible)
             {
                 ApplyTaskbarGeometry(_currentTaskbar);
@@ -315,7 +306,18 @@ public partial class OverlayBarWindow : Window
                 _onTaskbarRecreated();
                 RefreshThemeAndPosition();
             });
+            return IntPtr.Zero;
         }
+
+        // 锁定位置状态下在 WndProc 直接截获原生左键抬起消息，
+        // 避免 WS_EX_NOACTIVATE 窗口上 WPF CaptureMouse 在非前台态丢点击
+        if (msg == WM_LBUTTONUP && _config.LockPosition)
+        {
+            handled = true;
+            Dispatcher.BeginInvoke(_onToggleDetailPopover, DispatcherPriority.Input);
+            return IntPtr.Zero;
+        }
+
         return IntPtr.Zero;
     }
 
@@ -336,9 +338,6 @@ public partial class OverlayBarWindow : Window
         }
     }
 
-    /// <summary>
-    /// 供二次双击 exe 唤出时调用：复位到当前对齐边的安全默认间距并强制前置显示
-    /// </summary>
     public void ForceRevealAndReset()
     {
         _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
@@ -428,7 +427,6 @@ public partial class OverlayBarWindow : Window
 
         if (_config.DockAlignment == TaskbarDockAlignment.Right)
         {
-            // 锚定系统托盘区左边缘（TrayNotifyWnd.Left）；找不到时在右侧预留 84 DIP 避开时钟
             int rightAnchorPx = tb.TrayAreaLeftPx ?? (tb.TaskbarRectPx.Right - (int)Math.Round(84 * tb.Scale));
             xPx = rightAnchorPx - selfWidthPx - offsetPx;
         }
@@ -487,7 +485,6 @@ public partial class OverlayBarWindow : Window
         bool showRam = _config.ShowRam && snapshot.Memory is not null;
         bool showNet = _config.ShowNet && snapshot.Network is not null;
 
-        // 零托盘防失联保底：若全部项因异常或旧配置被隐藏，仍保留最小 CPU 或占位条确保可右键操作
         if (computeDevices.Count == 0 && !showRam && !showNet)
         {
             computeDevices.Add(snapshot.Cpu ?? new DeviceMetrics("fallback", "监控", "右键选择显示项", false, null, null, null, null));
@@ -512,8 +509,6 @@ public partial class OverlayBarWindow : Window
         {
             UpdateNetworkSlot(_networkView, snapshot.Network);
         }
-
-        DockBorder.ToolTip = BuildTooltipText(computeDevices, showRam ? snapshot.Memory : null, showNet ? snapshot.Network : null);
     }
 
     private void EnsureLayout(List<DeviceMetrics> computeDevices, bool showRam, bool showNet)
@@ -548,7 +543,6 @@ public partial class OverlayBarWindow : Window
             DevicesPanel.Children.Add(sep);
         }
 
-        // 阅读顺序：CPU -> RAM -> 核显 -> 独显 -> 网速
         var cpu = computeDevices.FirstOrDefault(d => !d.IsGpu);
         if (cpu is not null)
         {
@@ -592,16 +586,16 @@ public partial class OverlayBarWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // 第一行：徽标 (42) + 温度 (36) + 功耗 (36) = 114 DIP
+        // 第一行：徽标 (44) + 温度 (37) + 功耗 (37) = 118 DIP
         var topRow = new Grid { Height = 16 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(37) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(37) });
 
         var badgeText = new TextBlock
         {
             FontFamily = UiFont,
-            FontSize = 9.2,
+            FontSize = 10,
             FontWeight = FontWeights.Bold,
             HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
@@ -609,32 +603,32 @@ public partial class OverlayBarWindow : Window
         };
         var badgeBorder = new Border
         {
-            Width = 42,
+            Width = 44,
             Height = 15,
-            CornerRadius = new CornerRadius(3.5),
+            CornerRadius = new CornerRadius(3),
             Padding = new Thickness(2, 0, 2, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(11.4, FontWeights.Bold, 8.6, FontWeights.Medium, TextAlignment.Right);
+        var (tempBlock, tempVal, tempUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(tempBlock, 1);
 
-        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(10.6, FontWeights.SemiBold, 8.4, FontWeights.Normal, TextAlignment.Right);
+        var (powerBlock, powerVal, powerUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(powerBlock, 2);
 
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(tempBlock);
         topRow.Children.Add(powerBlock);
 
-        // 第二行：频率 (32) + 进度条区 (54) + 占用率 (28) = 114 DIP
+        // 第二行：频率 (33) + 进度条区 (55) + 占用率 (30) = 118 DIP
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(33) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(55) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
 
-        var (clockBlock, clockVal, clockUnit) = CreateDualRunMetric(9.8, FontWeights.Medium, 8.2, FontWeights.Normal, TextAlignment.Left);
+        var (clockBlock, clockVal, clockUnit) = CreateDualRunMetric(10, FontWeights.Medium, 9, FontWeights.Normal, TextAlignment.Left);
         Grid.SetColumn(clockBlock, 0);
 
         var loadFill = new Border
@@ -657,7 +651,7 @@ public partial class OverlayBarWindow : Window
         };
         Grid.SetColumn(loadTrack, 1);
 
-        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(9.8, FontWeights.SemiBold, 8.2, FontWeights.Normal, TextAlignment.Right);
+        var (loadBlock, loadVal, loadUnit) = CreateDualRunMetric(10, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(loadBlock, 2);
 
         bottomRow.Children.Add(clockBlock);
@@ -693,49 +687,49 @@ public partial class OverlayBarWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         };
 
-        // 第一行：紫标 RAM (34) + 物理实际占用 (50) + 物理占用率 (34) = 118 DIP
+        // 第一行：紫标 RAM (36) + 物理实际占用 (52) + 物理占用率 (34) = 122 DIP
         var topRow = new Grid { Height = 16 };
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(50) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
 
         var badgeText = new TextBlock
         {
             Text = "RAM",
             FontFamily = UiFont,
-            FontSize = 9.2,
+            FontSize = 10,
             FontWeight = FontWeights.Bold,
             HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
         var badgeBorder = new Border
         {
-            Width = 34,
+            Width = 36,
             Height = 15,
-            CornerRadius = new CornerRadius(3.5),
+            CornerRadius = new CornerRadius(3),
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
         Grid.SetColumn(badgeBorder, 0);
 
-        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(11.4, FontWeights.Bold, 8.6, FontWeights.Medium, TextAlignment.Right);
+        var (usedBlock, usedVal, usedUnit) = CreateDualRunMetric(12, FontWeights.Bold, 9, FontWeights.Medium, TextAlignment.Right);
         Grid.SetColumn(usedBlock, 1);
 
-        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(10.6, FontWeights.SemiBold, 8.4, FontWeights.Normal, TextAlignment.Right);
+        var (pctBlock, pctVal, pctUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(pctBlock, 2);
 
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(usedBlock);
         topRow.Children.Add(pctBlock);
 
-        // 第二行：提交页读数 (58) + 双层进度条 (60) = 118 DIP
+        // 第二行：提交页读数 (62) + 双层进度条 (60) = 122 DIP
         var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
-        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(58) });
+        bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
 
-        var commitPrefix = new Run { Text = "交 ", FontSize = 8.6, FontWeight = FontWeights.Normal };
-        var commitVal = new Run { FontSize = 9.8, FontWeight = FontWeights.Medium };
-        var commitUnit = new Run { Text = "G", FontSize = 8.2, FontWeight = FontWeights.Normal };
+        var commitPrefix = new Run { Text = "交 ", FontSize = 9, FontWeight = FontWeights.Normal };
+        var commitVal = new Run { FontSize = 10, FontWeight = FontWeights.Medium };
+        var commitUnit = new Run { Text = "G", FontSize = 9, FontWeight = FontWeights.Normal };
         var commitBlock = new TextBlock
         {
             FontFamily = UiFont,
@@ -748,7 +742,6 @@ public partial class OverlayBarWindow : Window
         commitBlock.Inlines.Add(commitUnit);
         Grid.SetColumn(commitBlock, 0);
 
-        // 双层叠加轨道：浅紫底层表示提交占比，实紫顶层表示物理实际占用
         var commitFill = new Border
         {
             Height = 4,
@@ -814,38 +807,38 @@ public partial class OverlayBarWindow : Window
 
         var downRow = new Grid { Height = 16 };
         downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
+        downRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
 
         var downArrow = new TextBlock
         {
             Text = "↓",
             FontFamily = UiFont,
-            FontSize = 10.5,
+            FontSize = 11,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(downArrow, 0);
 
-        var (downBlock, downVal, downUnit) = CreateDualRunMetric(10.8, FontWeights.SemiBold, 8.4, FontWeights.Normal, TextAlignment.Right);
+        var (downBlock, downVal, downUnit) = CreateDualRunMetric(11, FontWeights.SemiBold, 9, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(downBlock, 1);
         downRow.Children.Add(downArrow);
         downRow.Children.Add(downBlock);
 
         var upRow = new Grid { Height = 14, Margin = new Thickness(0, 2, 0, 0) };
         upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
+        upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
 
         var upArrow = new TextBlock
         {
             Text = "↑",
             FontFamily = UiFont,
-            FontSize = 10.0,
+            FontSize = 10,
             FontWeight = FontWeights.Bold,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(upArrow, 0);
 
-        var (upBlock, upVal, upUnit) = CreateDualRunMetric(10.0, FontWeights.Medium, 8.2, FontWeights.Normal, TextAlignment.Right);
+        var (upBlock, upVal, upUnit) = CreateDualRunMetric(10, FontWeights.Medium, 9, FontWeights.Normal, TextAlignment.Right);
         Grid.SetColumn(upBlock, 1);
         upRow.Children.Add(upArrow);
         upRow.Children.Add(upBlock);
@@ -896,7 +889,7 @@ public partial class OverlayBarWindow : Window
         if (m.IsSleeping)
         {
             view.TempValueRun.Text = "休眠";
-            view.TempValueRun.FontSize = 9.8;
+            view.TempValueRun.FontSize = 10;
             view.TempValueRun.FontWeight = FontWeights.Medium;
             view.TempValueRun.Foreground = _palette.MutedText;
             view.TempUnitRun.Text = string.Empty;
@@ -921,7 +914,7 @@ public partial class OverlayBarWindow : Window
 
         var alert = HardwareFormatter.GetTemperatureAlertLevel(m.TemperatureC, _config.HighTempThresholdC);
 
-        view.TempValueRun.FontSize = 11.4;
+        view.TempValueRun.FontSize = 12;
         view.TempValueRun.FontWeight = FontWeights.Bold;
         view.TempValueRun.Text = HardwareFormatter.FormatTemperatureValue(m.TemperatureC);
         view.TempUnitRun.Text = "°C";
@@ -1021,9 +1014,8 @@ public partial class OverlayBarWindow : Window
 
     private void ApplyThemeChrome()
     {
-        DockBorder.Background = _isMouseHovered ? _palette.DockHoverBackground : _palette.DockBackground;
-        DockBorder.BorderBrush = _isMouseHovered ? _palette.DockHoverBorderBrush : _palette.DockBorderBrush;
-        TopHighlightLine.Background = _palette.TopHighlightBrush;
+        DockBorder.Background = _palette.DockBackground;
+        DockBorder.BorderBrush = _palette.DockBorderBrush;
 
         foreach (var sep in _separators)
         {
@@ -1036,48 +1028,13 @@ public partial class OverlayBarWindow : Window
         }
     }
 
-    private static string BuildTooltipText(List<DeviceMetrics> devices, MemoryMetrics? mem, NetworkMetrics? net)
-    {
-        var lines = new List<string>(devices.Count + 3);
-        foreach (var d in devices)
-        {
-            string state = d.IsSleeping ? "休眠中" : (d.SourceNote ?? "活跃");
-            lines.Add($"{d.ShortName}：{d.FullName}（{state}）");
-        }
-        if (mem is not null)
-        {
-            lines.Add($"内存：已用 {HardwareFormatter.FormatBytesReadable(mem.PhysicalUsedBytes)} / {HardwareFormatter.FormatBytesReadable(mem.PhysicalTotalBytes)}，已提交 {HardwareFormatter.FormatBytesReadable(mem.CommitTotalBytes)} / {HardwareFormatter.FormatBytesReadable(mem.CommitLimitBytes)}");
-        }
-        if (net is not null)
-        {
-            lines.Add($"网络：{net.ActiveAdapterSummary}");
-        }
-        lines.Add("左键点击展开详情面板，右键打开系统设置菜单");
-        return string.Join(Environment.NewLine, lines);
-    }
-
-    private void DockBorder_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
-    {
-        _isMouseHovered = true;
-        DockBorder.Background = _palette.DockHoverBackground;
-        DockBorder.BorderBrush = _palette.DockHoverBorderBrush;
-        Cursor = _config.LockPosition ? System.Windows.Input.Cursors.Hand : System.Windows.Input.Cursors.SizeWE;
-    }
-
-    private void DockBorder_MouseLeave(object sender, System.Windows.Input.MouseEventArgs e)
-    {
-        _isMouseHovered = false;
-        if (!_isPointerDown)
-        {
-            DockBorder.Background = _palette.DockBackground;
-            DockBorder.BorderBrush = _palette.DockBorderBrush;
-        }
-    }
-
+    // 仅在用户主动解锁位置（LockPosition == false）时启用拖动，锁定态下所有点击由 WndProc 直接零延迟处理
     private void DockBorder_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        _isPointerDown = true;
-        _hasDragged = false;
+        if (_config.LockPosition || _currentTaskbar is null) return;
+
+        _isDraggingUnlocked = true;
+        _hasDraggedUnlocked = false;
         _dragStartCursorPx = System.Windows.Forms.Cursor.Position;
         _dragStartOffsetDip = _config.HorizontalOffsetDip;
         DockBorder.CaptureMouse();
@@ -1085,14 +1042,13 @@ public partial class OverlayBarWindow : Window
 
     private void DockBorder_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
     {
-        if (!_isPointerDown || _config.LockPosition || _currentTaskbar is null) return;
+        if (!_isDraggingUnlocked || _currentTaskbar is null) return;
 
         var nowPx = System.Windows.Forms.Cursor.Position;
         int dxPx = nowPx.X - _dragStartCursorPx.X;
-        if (!_hasDragged && Math.Abs(dxPx) < 4) return;
+        if (!_hasDraggedUnlocked && Math.Abs(dxPx) < 5) return;
 
-        _hasDragged = true;
-        // 靠左模式下向右拖增大偏移；靠右模式下向左拖增大距托盘左缘间距
+        _hasDraggedUnlocked = true;
         double deltaDip = dxPx / _currentTaskbar.Scale;
         double signedDelta = _config.DockAlignment == TaskbarDockAlignment.Right ? -deltaDip : deltaDip;
         double maxOffsetDip = Math.Max(0, (_currentTaskbar.TaskbarRectPx.Width / _currentTaskbar.Scale) - ActualWidth);
@@ -1102,18 +1058,17 @@ public partial class OverlayBarWindow : Window
 
     private void DockBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (!_isPointerDown) return;
-        _isPointerDown = false;
+        if (!_isDraggingUnlocked) return;
+        _isDraggingUnlocked = false;
         DockBorder.ReleaseMouseCapture();
 
-        if (_hasDragged)
+        if (_hasDraggedUnlocked)
         {
-            _hasDragged = false;
+            _hasDraggedUnlocked = false;
             _config.Save();
         }
         else
         {
-            // 未拖动视为点击，展开或收起详情面板
             _onToggleDetailPopover();
         }
     }
@@ -1121,6 +1076,7 @@ public partial class OverlayBarWindow : Window
     private void DockBorder_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
+        // 在鼠标右键抬起同步栈帧内直接弹出 Win32 原生菜单，保留系统前台输入权限
         _showContextMenu(System.Windows.Forms.Cursor.Position);
     }
 }

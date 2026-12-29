@@ -27,6 +27,7 @@ internal sealed class TaskbarTracker : IDisposable
     private IntPtr _foregroundHook;
     private IntPtr _explorerHook;
     private uint _hookedExplorerPid;
+    private long _lastExplorerSignalTickMs;
     private NativeMethods.WinEventDelegate? _foregroundCallback;
     private NativeMethods.WinEventDelegate? _explorerCallback;
 
@@ -105,6 +106,19 @@ internal sealed class TaskbarTracker : IDisposable
         uint dwmsEventTime)
     {
         if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
+
+        // 仅放行任务栏与任务栏浮层相关类名，过滤资源管理器文件窗口与桌面图标的大量无关事件风暴
+        string cls = NativeMethods.GetWindowClassName(hwnd);
+        if (cls is not ("Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "TaskListThumbnailWnd" or "Xaml_WindowedPopupClass" or "Windows.UI.Core.CoreWindow"))
+        {
+            return;
+        }
+
+        // 80ms 节流，避免连续动画帧阻塞 UI 线程鼠标输入
+        long now = Environment.TickCount64;
+        if (now - _lastExplorerSignalTickMs < 80) return;
+        _lastExplorerSignalTickMs = now;
+
         TaskbarZOrderPossiblyChanged?.Invoke();
     }
 

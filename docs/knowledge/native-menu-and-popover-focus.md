@@ -15,13 +15,14 @@ summary: "改右键菜单、点击展开详情面板、窗口焦点收起防抖�
 1. **WinForms `ContextMenuStrip` 风格割裂且焦点行为异常**：`ContextMenuStrip` 是老式自绘白底菜单，与 Win11 圆角阴影菜单观感冲突；在带 `WS_EX_NOACTIVATE` 的透明 WPF 窗口上直接弹菜单，常出现点击菜单外不自动收起。
 2. **WPF 窗口从未 `Show()` 时设 `Visibility = Visible` 不会弹出**：实机截图验收中发现，新建 `DetailPopoverWindow` 后若首次仅赋 `Visibility = Visibility.Visible`，不会创建底层 Win32 `HWND` 也不触发 `SourceInitialized`，导致 `_hwnd == IntPtr.Zero`、定位跳过且面板不可见。
 3. **点击常驻条收起详情面板时的“关了又开”竞态**：`DetailPopoverWindow` 靠 `Deactivated` 实现点外部自动收起。用户再次点击常驻条想关掉面板时，按下瞬间可能先触发 `Deactivated` 隐藏面板，松手时常驻条的 `MouseLeftButtonUp` 见面板已隐藏又把它重新打开；同时 `Show()` 刚结束若收到残留焦点切换也会瞬关。
-4. **移除系统托盘图标后的失联风险**：没有托盘兜底时，若用户把全部监控项取消勾选或极端情况下窗口被遮挡，将无法右键调出菜单或退出程序。
+4. **右键菜单阻塞与非激活窗丢点击**：在右键构建菜单时同步调用 `StartupManager.IsEnabled()`（内部拉起 `schtasks.exe /Query`）会把 UI 线程阻塞数百毫秒至 1 秒以上；此外在 `WS_EX_NOACTIVATE` 窗口上通过 WPF `MouseLeftButtonDown` 调用 `CaptureMouse()`，非前台态下容易丢掉配对 `MouseLeftButtonUp` 导致左键点击无反应。
+5. **移除系统托盘图标后的失联风险**：没有托盘兜底时，若用户把全部监控项取消勾选或极端情况下窗口被遮挡，将无法右键调出菜单或退出程序。
 
 ## 当前方案与边界
 
-- **纯 Win32 原生右键菜单**：[NativeContextMenu.cs](../../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs) 使用独立隐藏 `NativeWindow`（不带 `WS_EX_NOACTIVATE`）作为宿主，启动时调 `uxtheme.dll` 序数 `#135 SetPreferredAppMode(AllowDark)`，每次弹出前调 `#136 FlushMenuThemes()` 同步系统深浅色，按 MSDN 标准范式 `SetForegroundWindow -> TrackPopupMenuEx(TPM_RETURNCMD) -> PostMessage(WM_NULL)` 弹出，原生圆角阴影、子菜单与点击外部收起均由系统接管。
-- **详情面板首次 `Show()` 与双向防抖**：首次展开调用 `Show()` 并在定位后调用 `SetForegroundWindow` + `Activate()`；打开后 150 ms 内忽略伪 `Deactivated`，关闭后 240 ms 内（`WasJustClosed`）抑制常驻条左键单击重开，点击外部或按 `Esc` 均可干净收起。
-- **拖动与点击精准区分**：未锁定位置时，鼠标左键移动距离小于 4 px 视为点击展开详情，达到 4 px 以上视为横向微调边距并在松手保存，互不干扰。
+- **纯 Win32 原生右键菜单 + 异步缓存自启状态**：[NativeContextMenu.cs](../../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs) 使用独立隐藏 `NativeWindow`（不带 `WS_EX_NOACTIVATE`）作为宿主，启动时调 `uxtheme.dll` 序数 `#135 SetPreferredAppMode(AllowDark)`，每次弹出前调 `#136 FlushMenuThemes()` 同步系统深浅色，按 MSDN 标准范式 `SetForegroundWindow -> TrackPopupMenuEx(TPM_RETURNCMD) -> PostMessage(WM_NULL)` 弹出。开机自启状态在启动时由后台线程预读缓存，右键菜单弹出零外部进程阻塞。
+- **左键 `WndProc` 直截 + 右键同步栈帧直弹**：锁定位置常态下在 `OverlayBarWindow.WndProc` 直接处理 `WM_LBUTTONUP`（不调用 `CaptureMouse()`），彻底消除非前台态丢左键；右键菜单必须在 `MouseRightButtonUp` 同步栈帧内直接调用 `TrackPopupMenuEx`（不可 `Dispatcher.BeginInvoke` 异步延后，否则脱离输入消息权限导致 `SetForegroundWindow` 失败、菜单不出）。仅在用户主动解锁位置（`LockPosition == false`）时启用 WPF 拖动捕获。
+- **详情面板首次 `Show()` 与双向防抖**：首次展开调用 `Show()` 并在定位后强制 `SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW)`、调用 `SetForegroundWindow` + `Activate()`；打开后 280 ms 内忽略伪 `Deactivated`，关闭后 240 ms 内（`WasJustClosed`）抑制常驻条左键单击重开，点击外部或按 `Esc` 均可干净收起。
 - **零托盘双保险**：右键菜单禁止取消勾选最后 1 个显示项；单实例互斥检测到已有进程时，向命名 `EventWaitHandle`（`Local\TaskbarMonitor_ActivateEvent_v1`）发信号后退出，由现有实例执行 `ForceRevealAndReset()` 复位边距并前置显示。
 
 ## 验收入口与重评条件

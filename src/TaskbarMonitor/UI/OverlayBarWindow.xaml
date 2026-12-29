@@ -12,33 +12,22 @@
         Height="48"
         SnapsToDevicePixels="True"
         UseLayoutRounding="True"
-        TextOptions.TextFormattingMode="Display"
-        TextOptions.TextRenderingMode="ClearType">
+        TextOptions.TextFormattingMode="Display">
 
-    <!-- Win11 通透玻璃过渡外槽（32% 浅透柔白 / 8% 烟熏深透，带顶边 1px 微高光与自然悬停提亮） -->
+    <!-- 同色系高不透明柔光槽：兼顾 Win11 任务栏色彩融合与高锐度文字显示，无悬停变色干扰 -->
     <Border x:Name="DockBorder"
             Height="38"
             Margin="0,5,0,5"
+            Padding="7,2,7,2"
             CornerRadius="6"
             BorderThickness="1"
             VerticalAlignment="Center"
-            ClipToBounds="True"
-            MouseEnter="DockBorder_MouseEnter"
-            MouseLeave="DockBorder_MouseLeave"
             MouseLeftButtonDown="DockBorder_MouseLeftButtonDown"
             MouseLeftButtonUp="DockBorder_MouseLeftButtonUp"
             MouseMove="DockBorder_MouseMove"
             MouseRightButtonUp="DockBorder_MouseRightButtonUp">
-        <Grid>
-            <!-- 顶边 1px 柔光过渡线，贴近 Win11 Fluent 原生控件高光质感 -->
-            <Border x:Name="TopHighlightLine"
-                    Height="1"
-                    VerticalAlignment="Top"
-                    IsHitTestVisible="False" />
-            <StackPanel x:Name="DevicesPanel"
-                        Margin="7,2,7,2"
-                        Orientation="Horizontal"
-                        VerticalAlignment="Center" />
-        </Grid>
+        <StackPanel x:Name="DevicesPanel"
+                    Orientation="Horizontal"
+                    VerticalAlignment="Center" />
     </Border>
 </Window>

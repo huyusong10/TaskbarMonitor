@@ -166,7 +166,7 @@ public partial class DetailPopoverWindow : Window
 
         Deactivated += (_, _) =>
         {
-            if (Visibility == Visibility.Visible && (Environment.TickCount64 - _lastOpenedTickMs) > 150)
+            if (Visibility == Visibility.Visible && (Environment.TickCount64 - _lastOpenedTickMs) > 280)
             {
                 _lastDeactivatedTickMs = Environment.TickCount64;
                 HidePopover();
@@ -184,7 +184,6 @@ public partial class DetailPopoverWindow : Window
 
         _lastOpenedTickMs = Environment.TickCount64;
 
-        // WPF 窗口首次显示必须调用 Show() 才会创建 Win32 HWND 并触发 SourceInitialized
         if (!_hasShownOnce)
         {
             _hasShownOnce = true;
@@ -199,6 +198,12 @@ public partial class DetailPopoverWindow : Window
         PositionAboveAnchor(anchor);
         if (_hwnd != IntPtr.Zero)
         {
+            // 使用 SWP_SHOWWINDOW 强制置顶展现，即便前台锁限制 SetForegroundWindow 也能确保面板可见
+            NativeMethods.SetWindowPos(
+                _hwnd,
+                NativeMethods.HWND_TOPMOST,
+                0, 0, 0, 0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | 0x0040 /* SWP_SHOWWINDOW */);
             _ = NativeMethods.SetForegroundWindow(_hwnd);
         }
         Activate();
