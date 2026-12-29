@@ -86,7 +86,6 @@ public partial class DetailPopoverWindow : Window
         Brush BadgeSolidFg,
         Brush CpuColor,
         Color CpuAreaColor,
-        Brush KernelColor,
         Brush GpuColor,
         Color GpuAreaColor,
         Brush IntelColor,
@@ -115,7 +114,6 @@ public partial class DetailPopoverWindow : Window
             BadgeSolidFg: B(0xFF, 0xFF, 0xFF, 0xFF),
             CpuColor: B(0xFF, 0x1D, 0x4E, 0xD8),
             CpuAreaColor: Color.FromRgb(0x1D, 0x4E, 0xD8),
-            KernelColor: B(0xFF, 0xEA, 0x58, 0x0C),
             GpuColor: B(0xFF, 0x15, 0x80, 0x3D),
             GpuAreaColor: Color.FromRgb(0x15, 0x80, 0x3D),
             IntelColor: B(0xFF, 0x03, 0x69, 0xA1),
@@ -144,7 +142,6 @@ public partial class DetailPopoverWindow : Window
             BadgeSolidFg: B(0xFF, 0xFF, 0xFF, 0xFF),
             CpuColor: B(0xFF, 0x3B, 0x82, 0xF6),
             CpuAreaColor: Color.FromRgb(0x3B, 0x82, 0xF6),
-            KernelColor: B(0xFF, 0xFB, 0x92, 0x3C),
             GpuColor: B(0xFF, 0x22, 0xC5, 0x5E),
             GpuAreaColor: Color.FromRgb(0x22, 0xC5, 0x5E),
             IntelColor: B(0xFF, 0x0E, 0xA5, 0xE9),
@@ -173,7 +170,6 @@ public partial class DetailPopoverWindow : Window
             BadgeSolidFg: B(0xFF, 0x06, 0x20, 0x28),
             CpuColor: B(0xFF, 0x22, 0xD3, 0xEE),
             CpuAreaColor: Color.FromRgb(0x22, 0xD3, 0xEE),
-            KernelColor: B(0xFF, 0xFB, 0xBF, 0x24),
             GpuColor: B(0xFF, 0x34, 0xD3, 0x99),
             GpuAreaColor: Color.FromRgb(0x34, 0xD3, 0x99),
             IntelColor: B(0xFF, 0x38, 0xBD, 0xF8),
@@ -376,6 +372,28 @@ public partial class DetailPopoverWindow : Window
         }
     }
 
+    /// <summary>
+    /// 校验周期快照的详情作用域是否匹配当前打开槽位，过滤跨区切换或刚开窗时在途到达的旧作用域快照，
+    /// 防止已渲染的 60s 曲线与 Top 5 排行被旧区或 None 作用域的常规帧瞬间冲刷回空白。
+    /// </summary>
+    internal static bool IsSnapshotCompatibleWithSlot(HardwareSnapshot snapshot, BarSlotHitRegion slot)
+    {
+        if (snapshot.DetailScope != slot.Kind)
+        {
+            return false;
+        }
+
+        if (slot.Kind == DetailSectionKind.Gpu
+            && !string.IsNullOrEmpty(snapshot.DetailDeviceId)
+            && !string.IsNullOrEmpty(slot.DeviceId)
+            && !string.Equals(snapshot.DetailDeviceId, slot.DeviceId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     internal void UpdateIfOpen(HardwareSnapshot snapshot, TaskbarChildHost host, BarSlotHitRegion? refreshedSlot)
     {
         if (!IsOpen) return;
@@ -388,6 +406,11 @@ public partial class DetailPopoverWindow : Window
         if (_activeSlot is null)
         {
             HidePopover();
+            return;
+        }
+
+        if (!IsSnapshotCompatibleWithSlot(snapshot, _activeSlot))
+        {
             return;
         }
 
@@ -506,12 +529,11 @@ public partial class DetailPopoverWindow : Window
 
     private void ApplyTheme(bool isSystemLight)
     {
-        var key = _config.ColorTheme switch
-        {
-            TaskbarColorTheme.Obsidian => DashboardThemeKey.Obsidian,
-            TaskbarColorTheme.CyberCyan => DashboardThemeKey.CyberCyan,
-            _ => isSystemLight ? DashboardThemeKey.Light : DashboardThemeKey.Obsidian
-        };
+        var key = _config.ColorTheme == TaskbarColorTheme.CyberCyan
+            ? DashboardThemeKey.CyberCyan
+            : (BarThemePalette.PrefersDarkPopover(_config.ColorTheme) || !isSystemLight
+                ? DashboardThemeKey.Obsidian
+                : DashboardThemeKey.Light);
 
         if (_lastThemeKey == key) return;
         _lastThemeKey = key;

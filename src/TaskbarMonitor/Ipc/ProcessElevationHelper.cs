@@ -115,7 +115,16 @@ internal static class ProcessElevationHelper
     /// </summary>
     internal static string BuildCurrentUserMediumPipeSddl(string? explicitUserSid = null)
     {
-        string sid = explicitUserSid ?? WindowsIdentity.GetCurrent().User?.Value ?? "AU";
+        string sid;
+        if (!string.IsNullOrEmpty(explicitUserSid))
+        {
+            sid = explicitUserSid;
+        }
+        else
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            sid = identity.User?.Value ?? "AU";
+        }
         return $"D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)";
     }
 

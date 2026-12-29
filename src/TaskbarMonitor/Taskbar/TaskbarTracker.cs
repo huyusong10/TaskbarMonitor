@@ -19,8 +19,7 @@ internal sealed class TaskbarTracker : IDisposable
         NativeMethods.RECT MonitorWorkAreaPx,
         NativeMethods.RECT TaskbarRectPx,
         int? TrayAreaLeftPx,
-        uint Dpi,
-        bool IsAutoHideCollapsed)
+        uint Dpi)
     {
         public double Scale => Math.Max(1.0, Dpi / 96.0);
         public string DisplayLabel => IsPrimary ? $"{DeviceName} (主显示器)" : DeviceName;
@@ -48,19 +47,18 @@ internal sealed class TaskbarTracker : IDisposable
     public static List<MonitorTaskbarInfo> EnumerateTaskbars()
     {
         var list = new List<MonitorTaskbarInfo>();
-        bool isAutoHide = IsTaskbarAutoHideEnabled();
 
         IntPtr primaryTaskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
         if (primaryTaskbar != IntPtr.Zero)
         {
-            var info = BuildInfo(primaryTaskbar, isPrimary: true, isAutoHide);
+            var info = BuildInfo(primaryTaskbar, isPrimary: true);
             if (info is not null) list.Add(info);
         }
 
         IntPtr sec = IntPtr.Zero;
         while ((sec = NativeMethods.FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
         {
-            var info = BuildInfo(sec, isPrimary: false, isAutoHide);
+            var info = BuildInfo(sec, isPrimary: false);
             if (info is not null && list.All(x => x.MonitorHandle != info.MonitorHandle))
             {
                 list.Add(info);
@@ -85,7 +83,7 @@ internal sealed class TaskbarTracker : IDisposable
         return all.FirstOrDefault(x => x.IsPrimary) ?? all[0];
     }
 
-    private static MonitorTaskbarInfo? BuildInfo(IntPtr taskbarHwnd, bool isPrimary, bool isAutoHide)
+    private static MonitorTaskbarInfo? BuildInfo(IntPtr taskbarHwnd, bool isPrimary)
     {
         if (!NativeMethods.GetWindowRect(taskbarHwnd, out var tbRect))
         {
@@ -102,10 +100,6 @@ internal sealed class TaskbarTracker : IDisposable
         uint dpi = NativeMethods.GetEffectiveWindowDpi(taskbarHwnd, hMon);
         int? trayLeftPx = FindTrayAreaLeftPx(taskbarHwnd, tbRect, isPrimary);
 
-        int visibleTop = Math.Max(tbRect.Top, monInfo.rcMonitor.Top);
-        int visibleBottom = Math.Min(tbRect.Bottom, monInfo.rcMonitor.Bottom);
-        bool collapsed = isAutoHide && (visibleBottom - visibleTop < 12 || !NativeMethods.IsWindowVisible(taskbarHwnd));
-
         return new MonitorTaskbarInfo(
             DeviceName: monInfo.szDevice,
             IsPrimary: isPrimary,
@@ -115,8 +109,7 @@ internal sealed class TaskbarTracker : IDisposable
             MonitorWorkAreaPx: monInfo.rcWork,
             TaskbarRectPx: tbRect,
             TrayAreaLeftPx: trayLeftPx,
-            Dpi: dpi,
-            IsAutoHideCollapsed: collapsed);
+            Dpi: dpi);
     }
 
     private static int? FindTrayAreaLeftPx(IntPtr taskbarHwnd, NativeMethods.RECT tbRect, bool isPrimary)
@@ -145,16 +138,6 @@ internal sealed class TaskbarTracker : IDisposable
         }
 
         return null;
-    }
-
-    public static bool IsTaskbarAutoHideEnabled()
-    {
-        var data = new NativeMethods.APPBARDATA
-        {
-            cbSize = (uint)Marshal.SizeOf<NativeMethods.APPBARDATA>()
-        };
-        uint state = NativeMethods.SHAppBarMessage(NativeMethods.ABM_GETSTATE, ref data);
-        return (state & NativeMethods.ABS_AUTOHIDE) != 0;
     }
 
     public static bool IsSystemTaskbarLightTheme()

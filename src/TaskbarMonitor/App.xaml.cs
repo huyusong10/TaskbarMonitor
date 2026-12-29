@@ -35,7 +35,8 @@ public partial class App : Application
     private DetailPopoverWindow _detailPopover = null!;
 
     private CancellationTokenSource? _appCts;
-    private HardwareSnapshot? _latestSnapshot;
+    private Task? _sensorClientTask;
+    private volatile HardwareSnapshot? _latestSnapshot;
     private bool _cachedSystemLightTheme;
     private int _envRefreshPending;
     private int _trayAlignTickCounter;
@@ -82,21 +83,21 @@ public partial class App : Application
         _childHost = new TaskbarChildHost(
             _config,
             onLeftClick: HandleBarLeftClick,
-            onClickCancelled: () => _detailPopover.HidePopover(),
+            onClickCancelled: CancelPendingOrOpenDetail,
             onRightClick: ShowNativeMenuAt,
             onTaskbarRecreated: HandleTaskbarRecreated,
             onDpiChanged: OnEnvironmentChanged,
             onDragOffsetChanged: () =>
             {
-                if (_detailPopover.IsOpen && _latestSnapshot is not null)
+                if (_detailPopover.IsOpen)
                 {
                     var active = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
-                    _detailPopover.UpdateIfOpen(_latestSnapshot, _childHost, active);
+                    _detailPopover.RepositionForDpiChange(_childHost, active);
                 }
             });
 
         // 挂载任务栏子窗并立刻绘制初始占位帧
-        AttachAndRenderBar(forceRender: true);
+        AttachAndRenderBar(forceRender: true, refreshGeometry: true);
 
         _taskbarTracker.EnvironmentChanged += OnEnvironmentChanged;
         _taskbarTracker.StartTracking();
@@ -105,7 +106,7 @@ public partial class App : Application
 
         _appCts = new CancellationTokenSource();
         StartActivateSignalListener(_appCts.Token);
-        _ = RunSensorClientAsync(_appCts.Token);
+        _sensorClientTask = RunSensorClientAsync(_appCts.Token);
     }
 
     private async Task RunSensorClientAsync(CancellationToken ct)
@@ -129,10 +130,10 @@ public partial class App : Application
         _latestSnapshot = snapshot;
         Dispatcher.BeginInvoke(() =>
         {
-            // 靠右停靠时每 10 秒同步一次托盘左缘宽度，适配托盘图标增减
+            // 靠右停靠时每 10 秒校对一次托盘左缘宽度，仅托盘或任务栏几何变化时复用 DIB 平移
             if (++_trayAlignTickCounter % 10 == 0 && _config.DockAlignment == TaskbarDockAlignment.Right)
             {
-                _ = _childHost.EnsureAttachedToTaskbar();
+                _childHost.RefreshGeometryAndRepositionIfNeeded();
             }
 
             AttachAndRenderBar(forceRender: false);
@@ -151,9 +152,9 @@ public partial class App : Application
         }, DispatcherPriority.Normal);
     }
 
-    private void AttachAndRenderBar(bool forceRender)
+    private void AttachAndRenderBar(bool forceRender, bool refreshGeometry = false)
     {
-        if (!_childHost.EnsureAttachedToTaskbar() || _childHost.CurrentTaskbar is null)
+        if (!_childHost.EnsureAttachedToTaskbar(refreshGeometry) || _childHost.CurrentTaskbar is null)
         {
             return;
         }
@@ -175,7 +176,7 @@ public partial class App : Application
         Dispatcher.BeginInvoke(() =>
         {
             _cachedSystemLightTheme = TaskbarTracker.IsSystemTaskbarLightTheme();
-            AttachAndRenderBar(forceRender: true);
+            AttachAndRenderBar(forceRender: true, refreshGeometry: true);
         }, DispatcherPriority.Normal);
     }
 
@@ -186,7 +187,7 @@ public partial class App : Application
         {
             Interlocked.Exchange(ref _envRefreshPending, 0);
             _cachedSystemLightTheme = TaskbarTracker.IsSystemTaskbarLightTheme();
-            AttachAndRenderBar(forceRender: true);
+            AttachAndRenderBar(forceRender: true, refreshGeometry: true);
             if (_detailPopover.IsOpen)
             {
                 var refreshed = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
@@ -225,7 +226,7 @@ public partial class App : Application
                     Dispatcher.BeginInvoke(() =>
                     {
                         _childHost.ForceRevealAndReset();
-                        AttachAndRenderBar(forceRender: true);
+                        AttachAndRenderBar(forceRender: true, refreshGeometry: true);
                     });
                 }
             }, ct);
@@ -264,8 +265,7 @@ public partial class App : Application
         var hit = _barRenderer.HitTest(clientXpx);
         if (hit is null)
         {
-            Interlocked.Increment(ref _detailOpenGeneration);
-            _detailPopover.HidePopover();
+            CancelPendingOrOpenDetail();
             return;
         }
 
@@ -274,8 +274,7 @@ public partial class App : Application
         {
             if (string.Equals(_detailPopover.ActiveSlot?.SlotKey, hit.SlotKey, StringComparison.OrdinalIgnoreCase))
             {
-                Interlocked.Increment(ref _detailOpenGeneration);
-                _detailPopover.HidePopover();
+                CancelPendingOrOpenDetail();
                 return;
             }
 
@@ -304,6 +303,21 @@ public partial class App : Application
     }
 
     /// <summary>
+    /// 统一取消尚未返回的 80ms 等帧请求、收起弹窗并熄灭底部激活指示条与后台详采目标，
+    /// 防止首次左键等待期间被右键菜单或取消手势打断后留下孤立指示条与空转详采。
+    /// </summary>
+    private void CancelPendingOrOpenDetail()
+    {
+        Interlocked.Increment(ref _detailOpenGeneration);
+        _detailPopover.HidePopover();
+        _sensorClient.SetDetailTarget(DetailSectionKind.None, null);
+        if (_barRenderer.SetActiveSlot(null))
+        {
+            AttachAndRenderBar(forceRender: false);
+        }
+    }
+
+    /// <summary>
     /// 短等完整首帧直出（上限 80ms，RAM/GPU/NET 实测约 10~15ms，CPU 含常驻每核柱阵约 10ms）：
     /// 先立即点亮任务栏底部细指示条提供 0ms 触觉反馈，待详采快照返回后一次性渲染并弹窗/切区，
     /// 彻底消除先闪残缺空壳再回填变大的视觉跳变；带请求代次防快速连点竞态。
@@ -312,33 +326,44 @@ public partial class App : Application
     {
         int gen = Interlocked.Increment(ref _detailOpenGeneration);
 
-        _sensorClient.SetDetailTarget(targetSlot.Kind, targetSlot.DeviceId);
-        if (_barRenderer.SetActiveSlot(targetSlot.SlotKey))
+        try
         {
-            AttachAndRenderBar(forceRender: false);
+            _sensorClient.SetDetailTarget(targetSlot.Kind, targetSlot.DeviceId);
+            if (_barRenderer.SetActiveSlot(targetSlot.SlotKey))
+            {
+                AttachAndRenderBar(forceRender: false);
+            }
+
+            // D3 休眠显卡无底层硬件轮询需求，直接一步秒出精简休眠卡，零等待
+            bool isKnownSleepingGpu = targetSlot.Kind == DetailSectionKind.Gpu &&
+                (_latestSnapshot?.Gpus.Any(g =>
+                    string.Equals(g.Id, targetSlot.DeviceId, StringComparison.OrdinalIgnoreCase) && g.IsSleeping) == true);
+
+            HardwareSnapshot? freshSnap = isKnownSleepingGpu
+                ? _latestSnapshot
+                : await _sensorClient.RequestAdHocDetailRefreshAsync(targetSlot.Kind, targetSlot.DeviceId, timeoutMs: 80);
+
+            if (gen != Volatile.Read(ref _detailOpenGeneration))
+            {
+                return;
+            }
+
+            if (freshSnap is not null)
+            {
+                _latestSnapshot = freshSnap;
+            }
+
+            var refreshedSlot = _barRenderer.FindSlotByKey(targetSlot.SlotKey) ?? targetSlot;
+            _detailPopover.ShowOrSwitchToSlot(refreshedSlot, _childHost, _latestSnapshot);
         }
-
-        // D3 休眠显卡无底层硬件轮询需求，直接一步秒出精简休眠卡，零等待
-        bool isKnownSleepingGpu = targetSlot.Kind == DetailSectionKind.Gpu &&
-            (_latestSnapshot?.Gpus.Any(g =>
-                string.Equals(g.Id, targetSlot.DeviceId, StringComparison.OrdinalIgnoreCase) && g.IsSleeping) == true);
-
-        HardwareSnapshot? freshSnap = isKnownSleepingGpu
-            ? _latestSnapshot
-            : await _sensorClient.RequestAdHocDetailRefreshAsync(targetSlot.Kind, targetSlot.DeviceId, timeoutMs: 80);
-
-        if (gen != Volatile.Read(ref _detailOpenGeneration))
+        catch (Exception ex)
         {
-            return;
+            AppLogger.Warn($"展开或切换详情区失败 ({targetSlot.SlotKey})", ex);
+            if (gen == Volatile.Read(ref _detailOpenGeneration) && !_detailPopover.IsOpen)
+            {
+                CancelPendingOrOpenDetail();
+            }
         }
-
-        if (freshSnap is not null)
-        {
-            _latestSnapshot = freshSnap;
-        }
-
-        var refreshedSlot = _barRenderer.FindSlotByKey(targetSlot.SlotKey) ?? targetSlot;
-        _detailPopover.ShowOrSwitchToSlot(refreshedSlot, _childHost, _latestSnapshot);
     }
 
     private void HandleActiveSlotChanged(BarSlotHitRegion? activeSlot)
@@ -361,8 +386,7 @@ public partial class App : Application
 
     private void ShowNativeMenuAt(NativeMethods.POINT screenPoint)
     {
-        Interlocked.Increment(ref _detailOpenGeneration);
-        _detailPopover.HidePopover();
+        CancelPendingOrOpenDetail();
         _nativeMenu.ShowAt(screenPoint, BuildNativeMenu);
     }
 
@@ -438,6 +462,7 @@ public partial class App : Application
                 _config.DockAlignment = TaskbarDockAlignment.Left;
                 _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
                 _config.Save();
+                _ = _childHost.EnsureAttachedToTaskbar(refreshGeometry: true);
                 _childHost.RepositionOnly();
             }, isChecked: _config.DockAlignment == TaskbarDockAlignment.Left);
 
@@ -446,6 +471,7 @@ public partial class App : Application
                 _config.DockAlignment = TaskbarDockAlignment.Right;
                 _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
                 _config.Save();
+                _ = _childHost.EnsureAttachedToTaskbar(refreshGeometry: true);
                 _childHost.RepositionOnly();
             }, isChecked: _config.DockAlignment == TaskbarDockAlignment.Right);
 
@@ -460,6 +486,7 @@ public partial class App : Application
             {
                 _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
                 _config.Save();
+                _ = _childHost.EnsureAttachedToTaskbar(refreshGeometry: true);
                 _childHost.RepositionOnly();
             });
         });
@@ -559,7 +586,7 @@ public partial class App : Application
                 _config.TargetMonitorDeviceName = null;
                 _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
                 _config.Save();
-                AttachAndRenderBar(forceRender: true);
+                AttachAndRenderBar(forceRender: true, refreshGeometry: true);
             }, isChecked: string.IsNullOrWhiteSpace(_config.TargetMonitorDeviceName));
 
             var taskbars = TaskbarTracker.EnumerateTaskbars();
@@ -574,7 +601,7 @@ public partial class App : Application
                         _config.TargetMonitorDeviceName = devName;
                         _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
                         _config.Save();
-                        AttachAndRenderBar(forceRender: true);
+                        AttachAndRenderBar(forceRender: true, refreshGeometry: true);
                     }, isChecked: string.Equals(_config.TargetMonitorDeviceName, devName, StringComparison.OrdinalIgnoreCase));
                 }
             }
@@ -648,7 +675,10 @@ public partial class App : Application
     {
         AppLogger.Info("TaskbarMonitor UI 正常退出");
 
+        // 先在写锁保护下安全通知采集代理退出，再取消令牌并等待管道协程收敛，杜绝 Dispose 撞击读写流
+        _sensorClient?.NotifyShutdownToAgent();
         _appCts?.Cancel();
+        try { _sensorClientTask?.Wait(500); } catch { }
         try { _activateListenerTask?.Wait(500); } catch { }
 
         _detailPopover?.Close();

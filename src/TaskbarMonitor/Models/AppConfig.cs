@@ -90,11 +90,6 @@ public sealed class AppConfig
     public int HighTempThresholdC { get; set; } = 80;
 
     /// <summary>
-    /// 全屏应用运行时自动隐藏任务栏常驻条
-    /// </summary>
-    public bool HideOnFullscreen { get; set; } = true;
-
-    /// <summary>
     /// 目标显示器的设备名（如 \\.\DISPLAY1）；为空表示跟随主显示器
     /// </summary>
     public string? TargetMonitorDeviceName { get; set; }

@@ -39,8 +39,6 @@ internal sealed class TaskbarChildHost : IDisposable
     private IntPtr _dibBits;
     private int _dibWidth;
     private int _dibHeight;
-    private int _lastXRel = int.MinValue;
-    private int _lastYRel = int.MinValue;
 
     private bool _leftButtonDown;
     private bool _hasDragged;
@@ -113,10 +111,23 @@ internal sealed class TaskbarChildHost : IDisposable
     }
 
     /// <summary>
-    /// 刷新目标任务栏句柄；若首次挂载、切换显示器或 Explorer 重启则自动在目标 Shell_TrayWnd 内重建子窗
+    /// 确保纯 Win32 分层子窗已挂载到目标任务栏：
+    /// 稳态每秒刷新（refreshGeometry=false）仅校验窗口句柄存活，零 FindWindow/MonitorFromWindow 全枚举；
+    /// 仅首次挂载、切屏、DPI 变化、Explorer 重启或靠右定时校对托盘宽度时传 refreshGeometry=true 刷新任务栏几何。
     /// </summary>
-    public bool EnsureAttachedToTaskbar()
+    public bool EnsureAttachedToTaskbar(bool refreshGeometry = false)
     {
+        bool existingValid = _childHwnd != IntPtr.Zero
+                             && _parentTaskbarHwnd != IntPtr.Zero
+                             && _currentTaskbar is not null
+                             && NativeMethods.IsWindow(_childHwnd)
+                             && NativeMethods.IsWindow(_parentTaskbarHwnd);
+
+        if (existingValid && !refreshGeometry)
+        {
+            return true;
+        }
+
         var tb = TaskbarTracker.GetTargetTaskbar(_config.TargetMonitorDeviceName);
         _currentTaskbar = tb;
         if (tb is null || tb.TaskbarHandle == IntPtr.Zero)
@@ -125,11 +136,7 @@ internal sealed class TaskbarChildHost : IDisposable
             return false;
         }
 
-        bool needRecreate = _childHwnd == IntPtr.Zero
-                            || !NativeMethods.IsWindow(_childHwnd)
-                            || _parentTaskbarHwnd != tb.TaskbarHandle
-                            || !NativeMethods.IsWindow(_parentTaskbarHwnd);
-
+        bool needRecreate = !existingValid || _parentTaskbarHwnd != tb.TaskbarHandle;
         if (!needRecreate)
         {
             return true;
@@ -162,8 +169,6 @@ internal sealed class TaskbarChildHost : IDisposable
         }
 
         _parentTaskbarHwnd = tb.TaskbarHandle;
-        _lastXRel = int.MinValue;
-        _lastYRel = int.MinValue;
 
         // 置顶于目标任务栏子窗 Z-order 最前方，稳定覆盖底层的 DesktopWindowContentBridge
         _ = NativeMethods.SetWindowPos(
@@ -174,6 +179,27 @@ internal sealed class TaskbarChildHost : IDisposable
 
         AppLogger.Info($"已将纯 Win32 分层子窗挂载至任务栏 (child=0x{_childHwnd:X}, parent=0x{_parentTaskbarHwnd:X}, mon={tb.DeviceName})");
         return true;
+    }
+
+    /// <summary>
+    /// 供靠右停靠定时校对系统托盘左缘宽度：仅在托盘左缘或任务栏尺寸实际变动时才复用 DIB 平移位置
+    /// </summary>
+    public void RefreshGeometryAndRepositionIfNeeded()
+    {
+        if (_disposed) return;
+        int? prevTrayLeft = _currentTaskbar?.TrayAreaLeftPx;
+        var prevRect = _currentTaskbar?.TaskbarRectPx ?? default;
+
+        if (!EnsureAttachedToTaskbar(refreshGeometry: true) || _currentTaskbar is null) return;
+
+        bool geometryChanged = prevTrayLeft != _currentTaskbar.TrayAreaLeftPx
+                               || prevRect.Left != _currentTaskbar.TaskbarRectPx.Left
+                               || prevRect.Width != _currentTaskbar.TaskbarRectPx.Width
+                               || prevRect.Height != _currentTaskbar.TaskbarRectPx.Height;
+        if (geometryChanged && _dibWidth > 0 && _dibHeight > 0 && _dibBits != IntPtr.Zero)
+        {
+            CommitLayeredFrame(_currentTaskbar, _dibWidth, _dibHeight);
+        }
     }
 
     /// <summary>
@@ -239,9 +265,7 @@ internal sealed class TaskbarChildHost : IDisposable
     {
         _config.HorizontalOffsetDip = AppConfig.DefaultDockMarginDip;
         _config.Save();
-        _lastXRel = int.MinValue;
-        _lastYRel = int.MinValue;
-        if (EnsureAttachedToTaskbar() && _childHwnd != IntPtr.Zero)
+        if (EnsureAttachedToTaskbar(refreshGeometry: true) && _childHwnd != IntPtr.Zero)
         {
             _ = NativeMethods.ShowWindow(_childHwnd, NativeMethods.SW_SHOWNOACTIVATE);
             RepositionOnly();
@@ -298,9 +322,6 @@ internal sealed class TaskbarChildHost : IDisposable
         {
             _ = NativeMethods.ReleaseDC(IntPtr.Zero, screenDc);
         }
-
-        _lastXRel = xRel;
-        _lastYRel = yRel;
 
         // 若任务栏重建内部子窗把我们挤到下层，确保回到父窗最顶层（仍在 DesktopWindowContentBridge 之上）
         if (NativeMethods.GetWindow(_parentTaskbarHwnd, NativeMethods.GW_CHILD) != _childHwnd)
@@ -456,8 +477,6 @@ internal sealed class TaskbarChildHost : IDisposable
             case NativeMethods.WM_DPICHANGED_AFTERPARENT:
                 // Windows 设置中实时切换缩放比例（如 125% <-> 150% <-> 200%）或热插拔外接屏时由父任务栏立即通知，
                 // 避免依赖 DisplaySettingsChanged 遗漏纯缩放变更导致模糊或尺寸错位
-                _lastXRel = int.MinValue;
-                _lastYRel = int.MinValue;
                 _onDpiChanged();
                 return IntPtr.Zero;
         }
@@ -476,8 +495,6 @@ internal sealed class TaskbarChildHost : IDisposable
             _childHwnd = IntPtr.Zero;
         }
         _parentTaskbarHwnd = IntPtr.Zero;
-        _lastXRel = int.MinValue;
-        _lastYRel = int.MinValue;
     }
 
     public void Dispose()

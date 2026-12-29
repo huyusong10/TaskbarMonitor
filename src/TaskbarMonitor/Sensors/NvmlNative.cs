@@ -10,7 +10,10 @@ internal static class NvmlNative
     private const string NvmlDll = "nvml.dll";
 
     public const int NVML_SUCCESS = 0;
+    public const int NVML_ERROR_UNINITIALIZED = 1;
     public const int NVML_ERROR_INSUFFICIENT_SIZE = 7;
+    public const int NVML_ERROR_GPU_IS_LOST = 15;
+    public const int NVML_ERROR_RESET_REQUIRED = 26;
     public const int NVML_TEMPERATURE_GPU = 0;
     public const int NVML_CLOCK_GRAPHICS = 0;
     public const int NVML_CLOCK_SM = 1;

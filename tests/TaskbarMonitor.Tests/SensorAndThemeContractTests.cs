@@ -1,5 +1,6 @@
 using System.Net.NetworkInformation;
 using TaskbarMonitor.Formatting;
+using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Ipc;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
@@ -362,5 +363,55 @@ public sealed class SensorAndThemeContractTests
     {
         double actual = DetailPopoverWindow.ComputePopoverFitScale(availHeightDip, targetHeightDip);
         Assert.Equal(expectedScale, actual, precision: 3);
+    }
+
+    [Theory]
+    [InlineData(NvmlNative.NVML_SUCCESS, false)]
+    [InlineData(NvmlNative.NVML_ERROR_INSUFFICIENT_SIZE, false)]
+    [InlineData(NvmlNative.NVML_ERROR_UNINITIALIZED, true)]
+    [InlineData(NvmlNative.NVML_ERROR_GPU_IS_LOST, true)]
+    [InlineData(NvmlNative.NVML_ERROR_RESET_REQUIRED, true)]
+    public void NvidiaGpuProvider_IsFatalNvmlReturnCode_MatchesResetAndLostErrors(int rc, bool expectedFatal)
+    {
+        Assert.Equal(expectedFatal, NvidiaGpuProvider.IsFatalNvmlReturnCode(rc));
+    }
+
+    [Fact]
+    public void AppLogger_ConfigureProcessLogFile_IsolatesAgentAndUiPaths()
+    {
+        try
+        {
+            AppLogger.ConfigureProcessLogFile("sensor-agent.log");
+            Assert.EndsWith("sensor-agent.log", AppLogger.LogFilePath, StringComparison.OrdinalIgnoreCase);
+
+            // 忽略路径穿越段，仅保留文件名
+            AppLogger.ConfigureProcessLogFile(@"..\..\evil.log");
+            Assert.EndsWith("evil.log", AppLogger.LogFilePath, StringComparison.OrdinalIgnoreCase);
+            Assert.StartsWith(AppLogger.LogDirectory, AppLogger.LogFilePath, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            AppLogger.ConfigureProcessLogFile("app.log");
+        }
+    }
+
+    [Fact]
+    public void DetailPopoverWindow_IsSnapshotCompatibleWithSlot_FiltersMismatchedAndNoneScopes()
+    {
+        var cpuSlot = new BarSlotHitRegion(DetailSectionKind.Cpu, "cpu:0", "cpu:0", "CPU", 0, 100, 50);
+        var gpu1Slot = new BarSlotHitRegion(DetailSectionKind.Gpu, "nv:1", "nv:1", "5060Ti", 101, 200, 150);
+
+        HardwareSnapshot MakeSnap(DetailSectionKind scope, string? deviceId = null) => new(
+            Cpu: null, Memory: null, Gpus: [], Network: null, Battery: null, History: [],
+            IsPawnIoInstalled: true, Timestamp: DateTime.Now, DiagnosticSummary: null,
+            DetailScope: scope, DetailDeviceId: deviceId);
+
+        Assert.True(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Cpu, "cpu:0"), cpuSlot));
+        Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.None), cpuSlot));
+        Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Memory), cpuSlot));
+
+        Assert.True(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Gpu, "nv:1"), gpu1Slot));
+        Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Gpu, "intel:0"), gpu1Slot));
+        Assert.False(DetailPopoverWindow.IsSnapshotCompatibleWithSlot(MakeSnap(DetailSectionKind.Cpu, "cpu:0"), gpu1Slot));
     }
 }

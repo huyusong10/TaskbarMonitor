@@ -145,6 +145,64 @@ internal static class SensorAgentHost
             using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             var sessionCt = sessionCts.Token;
 
+            // 托管 CPU 首帧补推任务，确保切区/断连时立即取消并在会话释放 writeLock/writer/server 前完全收敛
+            var followupLock = new object();
+            CancellationTokenSource? activeFollowupCts = null;
+            var pendingFollowups = new List<Task>();
+
+            void CancelPendingFollowup()
+            {
+                lock (followupLock)
+                {
+                    if (activeFollowupCts is not null)
+                    {
+                        try { activeFollowupCts.Cancel(); } catch { }
+                    }
+                }
+            }
+
+            void ScheduleCpuFollowup()
+            {
+                CancelPendingFollowup();
+                var localCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+                var localCt = localCts.Token;
+                Task spawned = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await Task.Delay(160, localCt);
+                        var (afterScope, afterDev) = GetDetailTarget();
+                        if (afterScope == DetailSectionKind.Cpu && server.IsConnected && !localCt.IsCancellationRequested)
+                        {
+                            var followup = monitor.Collect(DetailSectionKind.Cpu, afterDev, isAdHocRefresh: true);
+                            await SendAsync(new SensorPipeMessage("snapshot", Snapshot: followup), localCt);
+                        }
+                    }
+                    catch
+                    {
+                        // 取消或管道断开时静默退出
+                    }
+                    finally
+                    {
+                        lock (followupLock)
+                        {
+                            if (ReferenceEquals(activeFollowupCts, localCts))
+                            {
+                                activeFollowupCts = null;
+                            }
+                        }
+                        localCts.Dispose();
+                    }
+                }, CancellationToken.None);
+
+                lock (followupLock)
+                {
+                    pendingFollowups.RemoveAll(t => t.IsCompleted);
+                    activeFollowupCts = localCts;
+                    pendingFollowups.Add(spawned);
+                }
+            }
+
             // 命令读取任务
             var readTask = Task.Run(async () =>
             {
@@ -171,6 +229,10 @@ internal static class SensorAgentHost
                             case "detail":
                                 var nextScope = cmd.DetailScope
                                     ?? (cmd.DetailOpen == true ? DetailSectionKind.Cpu : DetailSectionKind.None);
+                                if (nextScope != DetailSectionKind.Cpu)
+                                {
+                                    CancelPendingFollowup();
+                                }
                                 SetDetailTarget(nextScope, cmd.DetailDeviceId);
                                 break;
 
@@ -188,23 +250,11 @@ internal static class SensorAgentHost
 
                                 if (needCpuFollowup)
                                 {
-                                    _ = Task.Run(async () =>
-                                    {
-                                        try
-                                        {
-                                            await Task.Delay(160, sessionCt);
-                                            var (afterScope, afterDev) = GetDetailTarget();
-                                            if (afterScope == DetailSectionKind.Cpu && server.IsConnected)
-                                            {
-                                                var followup = monitor.Collect(DetailSectionKind.Cpu, afterDev, isAdHocRefresh: true);
-                                                await SendAsync(new SensorPipeMessage("snapshot", Snapshot: followup), sessionCt);
-                                            }
-                                        }
-                                        catch
-                                        {
-                                            // 取消或管道断开时静默退出
-                                        }
-                                    }, sessionCt);
+                                    ScheduleCpuFollowup();
+                                }
+                                else
+                                {
+                                    CancelPendingFollowup();
                                 }
                                 break;
 
@@ -267,8 +317,19 @@ internal static class SensorAgentHost
             }
 
             SetDetailTarget(DetailSectionKind.None, null);
+            CancelPendingFollowup();
             sessionCts.Cancel();
             try { await readTask; } catch { }
+
+            Task[] remainingFollowups;
+            lock (followupLock)
+            {
+                remainingFollowups = [.. pendingFollowups];
+            }
+            if (remainingFollowups.Length > 0)
+            {
+                try { await Task.WhenAll(remainingFollowups); } catch { }
+            }
         }
     }
 }

@@ -24,6 +24,7 @@ internal static class Program
 
         if (isSensorMode)
         {
+            AppLogger.ConfigureProcessLogFile("sensor-agent.log");
             return SensorAgentHost.Run(parentPid);
         }
 
@@ -33,15 +34,19 @@ internal static class Program
             string? exePath = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(exePath))
             {
+                // 提前切到采集代理独立日志，避免派生 --ui 后双进程并发写同一 app.log 互相锁文件
+                AppLogger.ConfigureProcessLogFile("sensor-agent.log");
                 int? uiPid = ProcessElevationHelper.LaunchUnelevated(exePath, "--ui");
                 if (uiPid.HasValue)
                 {
                     return SensorAgentHost.Run(parentPid: uiPid.Value);
                 }
+                AppLogger.ConfigureProcessLogFile("app.log");
                 AppLogger.Warn("降权派生 UI 进程失败，回退当前进程直接启动界面");
             }
         }
 
+        AppLogger.ConfigureProcessLogFile("app.log");
         return RunWpfUi(spawnedByElevatedParent: isUiMode);
     }
 

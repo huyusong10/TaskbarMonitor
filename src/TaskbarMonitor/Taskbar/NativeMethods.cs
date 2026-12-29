@@ -6,7 +6,6 @@ internal static class NativeMethods
 {
     public const int GWL_EXSTYLE = -20;
     public const nint WS_EX_TOOLWINDOW = 0x00000080;
-    public const nint WS_EX_APPWINDOW = 0x00040000;
     public const uint WS_CHILD = 0x40000000;
     public const uint WS_VISIBLE = 0x10000000;
     public const uint WS_CLIPSIBLINGS = 0x04000000;
@@ -19,7 +18,6 @@ internal static class NativeMethods
     public const uint SWP_NOZORDER = 0x0004;
     public const uint SWP_NOACTIVATE = 0x0010;
     public const uint SWP_SHOWWINDOW = 0x0040;
-    public const uint SWP_NOCOPYBITS = 0x0100;
 
     public const int SW_HIDE = 0;
     public const int SW_SHOWNOACTIVATE = 4;
@@ -33,16 +31,12 @@ internal static class NativeMethods
     public const uint WM_LBUTTONUP = 0x0202;
     public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_CAPTURECHANGED = 0x0215;
-    public const uint WM_DPICHANGED = 0x02E0;
     public const uint WM_DPICHANGED_AFTERPARENT = 0x02E3;
 
     public const int IDC_ARROW = 32512;
     public const byte AC_SRC_OVER = 0x00;
     public const byte AC_SRC_ALPHA = 0x01;
     public const uint ULW_ALPHA = 0x00000002;
-
-    public const uint ABM_GETSTATE = 0x00000004;
-    public const int ABS_AUTOHIDE = 0x0000001;
 
     public const uint MONITOR_DEFAULTTONEAREST = 0x00000002;
     public const int MDT_EFFECTIVE_DPI = 0;
@@ -124,17 +118,6 @@ internal static class NativeMethods
         public string? LpszMenuName;
         public string LpszClassName;
         public IntPtr HIconSm;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct APPBARDATA
-    {
-        public uint cbSize;
-        public IntPtr hWnd;
-        public uint uCallbackMessage;
-        public uint uEdge;
-        public RECT rc;
-        public IntPtr lParam;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -305,9 +288,6 @@ internal static class NativeMethods
 
     [DllImport("shcore.dll")]
     public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
-
-    [DllImport("shell32.dll")]
-    public static extern uint SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
 
     [DllImport("user32.dll")]
     public static extern IntPtr CreatePopupMenu();

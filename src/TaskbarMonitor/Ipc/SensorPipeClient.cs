@@ -1,6 +1,7 @@
 using System.IO;
 using System.IO.Pipes;
 using System.Text;
+using System.Threading.Channels;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
@@ -10,13 +11,16 @@ namespace TaskbarMonitor.Ipc;
 
 /// <summary>
 /// 普通权限 UI 进程侧的硬件数据客户端：
-/// 优先连接高权限 --sensor 采集代理的命名管道；若用户取消 UAC 提权或代理暂不可用，
-/// 自动透明回落至本进程内的非管理员 HardwareMonitorService（仍完整采集 Win32 CPU 频载、NVML GPU、内存与网速）。
+/// 优先连接高权限 --sensor 采集代理的命名管道，所有上行命令经单消费者 Channel 严格按 FIFO 顺序写出，
+/// 消除异步并发写 StreamWriter 与 detail/adhoc 乱序竞态；若用户取消 UAC 提权或代理暂不可用，
+/// 自动透明回落至本进程内的非管理员 HardwareMonitorService。
 /// </summary>
 internal sealed class SensorPipeClient : IDisposable
 {
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _fallbackWakeup = new(0, 1);
+    private readonly Channel<SensorPipeCommand> _commandQueue = Channel.CreateUnbounded<SensorPipeCommand>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
 
     private NamedPipeClientStream? _pipe;
     private StreamWriter? _writer;
@@ -36,6 +40,7 @@ internal sealed class SensorPipeClient : IDisposable
     private string? _detailDeviceId;
     private volatile int _refreshIntervalMs = 1000;
     private volatile bool _isStartupEnabled;
+    private int _shutdownNotified;
     private bool _disposed;
 
     public event Action<HardwareSnapshot>? SnapshotReceived;
@@ -58,7 +63,7 @@ internal sealed class SensorPipeClient : IDisposable
             string? exePath = Environment.ProcessPath;
             if (!string.IsNullOrEmpty(exePath))
             {
-                var agentProc = ProcessElevationHelper.LaunchElevatedSensorAgent(exePath, Environment.ProcessId);
+                using var agentProc = ProcessElevationHelper.LaunchElevatedSensorAgent(exePath, Environment.ProcessId);
                 if (agentProc is not null)
                 {
                     connected = await TryConnectPipeAsync(6000, ct);
@@ -68,8 +73,19 @@ internal sealed class SensorPipeClient : IDisposable
 
         if (connected)
         {
-            await SendCommandAsync(new SensorPipeCommand("config", IntervalMs: _refreshIntervalMs), ct);
-            await ReadPipeLoopAsync(ct);
+            EnqueueCommand(new SensorPipeCommand("config", IntervalMs: _refreshIntervalMs));
+            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var writerTask = RunCommandWriterLoopAsync(sessionCts.Token);
+            try
+            {
+                await ReadPipeLoopAsync(sessionCts.Token);
+            }
+            finally
+            {
+                sessionCts.Cancel();
+                try { await writerTask; } catch { }
+            }
+
             if (ct.IsCancellationRequested) return;
         }
 
@@ -112,6 +128,22 @@ internal sealed class SensorPipeClient : IDisposable
         }
 
         return false;
+    }
+
+    private async Task RunCommandWriterLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var cmd in _commandQueue.Reader.ReadAllAsync(ct))
+            {
+                if (!_isConnectedToAgent) break;
+                await WriteCommandSerializedAsync(cmd, ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // 会话结束
+        }
     }
 
     private async Task ReadPipeLoopAsync(CancellationToken ct)
@@ -199,11 +231,11 @@ internal sealed class SensorPipeClient : IDisposable
         _refreshIntervalMs = intervalMs;
         if (_isConnectedToAgent)
         {
-            _ = SendCommandAsync(new SensorPipeCommand("config", IntervalMs: intervalMs), CancellationToken.None);
+            EnqueueCommand(new SensorPipeCommand("config", IntervalMs: intervalMs));
         }
         else if (_fallbackWakeup.CurrentCount == 0)
         {
-            _fallbackWakeup.Release();
+            try { _fallbackWakeup.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -211,17 +243,22 @@ internal sealed class SensorPipeClient : IDisposable
     {
         lock (_detailLock)
         {
+            // 相同目标去重，避免切区流程中重复向管道发两条相同的 detail 指令
+            if (_detailScope == scope && string.Equals(_detailDeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
             _detailScope = scope;
             _detailDeviceId = deviceId;
         }
 
         if (_isConnectedToAgent)
         {
-            _ = SendCommandAsync(new SensorPipeCommand(
+            EnqueueCommand(new SensorPipeCommand(
                 "detail",
                 DetailOpen: scope != DetailSectionKind.None,
                 DetailScope: scope,
-                DetailDeviceId: deviceId), CancellationToken.None);
+                DetailDeviceId: deviceId));
         }
         else if (scope != DetailSectionKind.Cpu)
         {
@@ -249,10 +286,10 @@ internal sealed class SensorPipeClient : IDisposable
                 _pendingAdHocDeviceId = deviceId;
             }
 
-            await SendCommandAsync(new SensorPipeCommand(
+            EnqueueCommand(new SensorPipeCommand(
                 "adhoc",
                 DetailScope: scope,
-                DetailDeviceId: deviceId), CancellationToken.None);
+                DetailDeviceId: deviceId));
 
             using var cts = new CancellationTokenSource(timeoutMs);
             try
@@ -275,18 +312,25 @@ internal sealed class SensorPipeClient : IDisposable
             {
                 _ = Task.Run(async () =>
                 {
-                    await Task.Delay(160);
-                    DetailSectionKind curScope;
-                    string? curDev;
-                    lock (_detailLock)
+                    try
                     {
-                        curScope = _detailScope;
-                        curDev = _detailDeviceId;
+                        await Task.Delay(160);
+                        DetailSectionKind curScope;
+                        string? curDev;
+                        lock (_detailLock)
+                        {
+                            curScope = _detailScope;
+                            curDev = _detailDeviceId;
+                        }
+                        if (!_disposed && curScope == DetailSectionKind.Cpu && _localFallback is not null)
+                        {
+                            var followup = _localFallback.Collect(DetailSectionKind.Cpu, curDev, isAdHocRefresh: true);
+                            SnapshotReceived?.Invoke(followup);
+                        }
                     }
-                    if (curScope == DetailSectionKind.Cpu && _localFallback is not null)
+                    catch
                     {
-                        var followup = _localFallback.Collect(DetailSectionKind.Cpu, curDev, isAdHocRefresh: true);
-                        SnapshotReceived?.Invoke(followup);
+                        // 退出或释放阶段静默忽略
                     }
                 });
             }
@@ -331,7 +375,7 @@ internal sealed class SensorPipeClient : IDisposable
         {
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pendingDiagTcs = tcs;
-            await SendCommandAsync(new SensorPipeCommand("diag"), CancellationToken.None);
+            EnqueueCommand(new SensorPipeCommand("diag"));
             using var timeout = new CancellationTokenSource(1500);
             try
             {
@@ -358,7 +402,7 @@ internal sealed class SensorPipeClient : IDisposable
         {
             var tcs = new TaskCompletionSource<(bool, bool, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
             _pendingStartupTcs = tcs;
-            await SendCommandAsync(new SensorPipeCommand("startup", StartupEnable: enable), CancellationToken.None);
+            EnqueueCommand(new SensorPipeCommand("startup", StartupEnable: enable));
             using var timeout = new CancellationTokenSource(6000);
             try
             {
@@ -373,22 +417,44 @@ internal sealed class SensorPipeClient : IDisposable
         return (false, _isStartupEnabled, "当前处于未提权降级模式，设置静默提权开机自启需要管理员权限。请重新启动程序并允许 UAC 授权后再开启。");
     }
 
+    /// <summary>
+    /// 退出前在串行写锁保护下安全发送 shutdown 指令，彻底避免与异步写协程并发撞毁 StreamWriter
+    /// </summary>
     public void NotifyShutdownToAgent()
     {
+        if (Interlocked.Exchange(ref _shutdownNotified, 1) != 0) return;
         if (!_isConnectedToAgent || _writer is null || _pipe is null || !_pipe.IsConnected) return;
+        bool acquired = false;
         try
         {
-            string json = SensorPipeProtocol.SerializeCommand(new SensorPipeCommand("shutdown"));
-            _writer.WriteLine(json);
-            _writer.Flush();
+            acquired = _writeLock.Wait(200);
+            if (!acquired) return;
+            if (_pipe is not null && _pipe.IsConnected && _writer is not null)
+            {
+                string json = SensorPipeProtocol.SerializeCommand(new SensorPipeCommand("shutdown"));
+                _writer.WriteLine(json);
+                _writer.Flush();
+            }
         }
         catch
         {
             // 退出阶段忽略管道异常
         }
+        finally
+        {
+            if (acquired)
+            {
+                try { _writeLock.Release(); } catch (ObjectDisposedException) { }
+            }
+        }
     }
 
-    private async Task SendCommandAsync(SensorPipeCommand cmd, CancellationToken ct)
+    private void EnqueueCommand(SensorPipeCommand cmd)
+    {
+        _ = _commandQueue.Writer.TryWrite(cmd);
+    }
+
+    private async Task WriteCommandSerializedAsync(SensorPipeCommand cmd, CancellationToken ct)
     {
         if (!_isConnectedToAgent || _writer is null || _pipe is null || !_pipe.IsConnected) return;
         string json = SensorPipeProtocol.SerializeCommand(cmd);
@@ -415,6 +481,7 @@ internal sealed class SensorPipeClient : IDisposable
         if (_disposed) return;
         _disposed = true;
 
+        _commandQueue.Writer.TryComplete();
         NotifyShutdownToAgent();
         _writer?.Dispose();
         _pipe?.Dispose();

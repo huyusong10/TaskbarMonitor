@@ -1,4 +1,5 @@
 using System.IO;
+using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using Xunit;
 
@@ -28,7 +29,6 @@ public sealed class AppConfigTests : IDisposable
             ColorTheme = TaskbarColorTheme.SemanticColor,
             RefreshIntervalMs = 2000,
             HighTempThresholdC = 85,
-            HideOnFullscreen = false,
             TargetMonitorDeviceName = @"\\.\DISPLAY2",
             HorizontalOffsetDip = 24,
             LockPosition = false,
@@ -46,7 +46,6 @@ public sealed class AppConfigTests : IDisposable
         Assert.Equal(TaskbarColorTheme.SemanticColor, loaded.ColorTheme);
         Assert.Equal(2000, loaded.RefreshIntervalMs);
         Assert.Equal(85, loaded.HighTempThresholdC);
-        Assert.False(loaded.HideOnFullscreen);
         Assert.Equal(@"\\.\DISPLAY2", loaded.TargetMonitorDeviceName);
         Assert.Equal(24, loaded.HorizontalOffsetDip);
         Assert.False(loaded.LockPosition);
@@ -75,16 +74,42 @@ public sealed class AppConfigTests : IDisposable
     }
 
     [Fact]
+    public void Load_LegacyJsonWithRemovedHideOnFullscreen_LoadsCleanly()
+    {
+        string path = Path.Combine(_tempDir, "legacy.json");
+        File.WriteAllText(path, """
+            {
+              "ShowCpu": true,
+              "HideOnFullscreen": false,
+              "RefreshIntervalMs": 2000
+            }
+            """);
+
+        var cfg = AppConfig.Load(path);
+
+        Assert.True(cfg.ShowCpu);
+        Assert.Equal(2000, cfg.RefreshIntervalMs);
+    }
+
+    [Fact]
     public void Load_CorruptedJson_FallsBackToDefaults()
     {
         string path = Path.Combine(_tempDir, "corrupted.json");
         File.WriteAllText(path, "{ not valid json");
 
-        var cfg = AppConfig.Load(path);
+        AppLogger.SuppressFileWriteForTests = true;
+        try
+        {
+            var cfg = AppConfig.Load(path);
 
-        Assert.True(cfg.ShowCpu);
-        Assert.Equal(1000, cfg.RefreshIntervalMs);
-        Assert.Equal(80, cfg.HighTempThresholdC);
+            Assert.True(cfg.ShowCpu);
+            Assert.Equal(1000, cfg.RefreshIntervalMs);
+            Assert.Equal(80, cfg.HighTempThresholdC);
+        }
+        finally
+        {
+            AppLogger.SuppressFileWriteForTests = false;
+        }
     }
 
     public void Dispose()

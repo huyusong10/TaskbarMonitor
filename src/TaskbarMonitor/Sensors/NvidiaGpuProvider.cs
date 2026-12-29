@@ -13,10 +13,12 @@ namespace TaskbarMonitor.Sensors;
 public sealed class NvidiaGpuProvider : IDisposable
 {
     private const long InitRetryCooldownMs = 15_000;
+    private const int MaxConsecutiveAllFailTicks = 3;
 
     private readonly List<GpuEntry> _entries = [];
     private bool _initialized;
     private long _lastInitFailureTickMs;
+    private int _consecutiveAllFailTicks;
     private string? _lastLoggedFailure;
 
     private sealed class GpuEntry
@@ -89,6 +91,7 @@ public sealed class NvidiaGpuProvider : IDisposable
 
             _initialized = true;
             _lastInitFailureTickMs = 0;
+            _consecutiveAllFailTicks = 0;
             _lastLoggedFailure = null;
             _entries.Clear();
 
@@ -157,6 +160,29 @@ public sealed class NvidiaGpuProvider : IDisposable
         }
     }
 
+    /// <summary>
+    /// 判断 NVML 返回码是否属于不可自动恢复的句柄失效状态（驱动 TDR 重置、系统休眠唤醒或掉卡）
+    /// </summary>
+    internal static bool IsFatalNvmlReturnCode(int rc) =>
+        rc is NvmlNative.NVML_ERROR_UNINITIALIZED
+           or NvmlNative.NVML_ERROR_GPU_IS_LOST
+           or NvmlNative.NVML_ERROR_RESET_REQUIRED;
+
+    /// <summary>
+    /// 驱动重置或句柄失效后主动释放旧 NVML 上下文并清空缓存 LUID/句柄，待冷却后重新初始化自愈
+    /// </summary>
+    private void ResetNvmlForReinit(string reason)
+    {
+        if (_initialized)
+        {
+            try { _ = NvmlNative.Shutdown(); } catch { }
+            _initialized = false;
+        }
+        _entries.Clear();
+        _consecutiveAllFailTicks = 0;
+        RecordInitFailure(reason);
+    }
+
     internal static DevicePowerMonitor.DisplayAdapterPowerInfo? MatchNvidiaAdapter(
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> nvAdapters,
         uint? pciBus,
@@ -196,6 +222,9 @@ public sealed class NvidiaGpuProvider : IDisposable
         EnsureInitialized(adapters);
         var results = new List<DeviceMetrics>(_entries.Count);
         var nvAdapters = adapters.Where(a => a.IsNvidia).ToList();
+        bool sawAwakeGpu = false;
+        bool anyCoreMetricSucceeded = false;
+        int? fatalRc = null;
 
         foreach (var entry in _entries)
         {
@@ -218,37 +247,68 @@ public sealed class NvidiaGpuProvider : IDisposable
             }
 
             if (entry.Handle == IntPtr.Zero) continue;
+            sawAwakeGpu = true;
 
             float? temp = null;
             float? power = null;
             float? clock = null;
             float? load = null;
 
-            if (NvmlNative.DeviceGetTemperature(entry.Handle, NvmlNative.NVML_TEMPERATURE_GPU, out uint t) == NvmlNative.NVML_SUCCESS)
+            int rcTemp = NvmlNative.DeviceGetTemperature(entry.Handle, NvmlNative.NVML_TEMPERATURE_GPU, out uint t);
+            if (rcTemp == NvmlNative.NVML_SUCCESS)
             {
                 temp = t;
+                anyCoreMetricSucceeded = true;
+            }
+            else if (IsFatalNvmlReturnCode(rcTemp))
+            {
+                fatalRc ??= rcTemp;
             }
 
-            if (NvmlNative.DeviceGetPowerUsage(entry.Handle, out uint mw) == NvmlNative.NVML_SUCCESS)
+            int rcPower = NvmlNative.DeviceGetPowerUsage(entry.Handle, out uint mw);
+            if (rcPower == NvmlNative.NVML_SUCCESS)
             {
                 power = mw / 1000f;
+                anyCoreMetricSucceeded = true;
+            }
+            else if (IsFatalNvmlReturnCode(rcPower))
+            {
+                fatalRc ??= rcPower;
             }
 
-            if (NvmlNative.DeviceGetClockInfo(entry.Handle, NvmlNative.NVML_CLOCK_GRAPHICS, out uint mhz) == NvmlNative.NVML_SUCCESS)
+            int rcClock = NvmlNative.DeviceGetClockInfo(entry.Handle, NvmlNative.NVML_CLOCK_GRAPHICS, out uint mhz);
+            if (rcClock == NvmlNative.NVML_SUCCESS)
             {
                 clock = mhz;
+                anyCoreMetricSucceeded = true;
             }
-            else if (NvmlNative.DeviceGetClockInfo(entry.Handle, NvmlNative.NVML_CLOCK_SM, out uint smMhz) == NvmlNative.NVML_SUCCESS)
+            else
             {
-                clock = smMhz;
+                if (IsFatalNvmlReturnCode(rcClock)) fatalRc ??= rcClock;
+                int rcSm = NvmlNative.DeviceGetClockInfo(entry.Handle, NvmlNative.NVML_CLOCK_SM, out uint smMhz);
+                if (rcSm == NvmlNative.NVML_SUCCESS)
+                {
+                    clock = smMhz;
+                    anyCoreMetricSucceeded = true;
+                }
+                else if (IsFatalNvmlReturnCode(rcSm))
+                {
+                    fatalRc ??= rcSm;
+                }
             }
 
-            if (NvmlNative.DeviceGetUtilizationRates(entry.Handle, out var util) == NvmlNative.NVML_SUCCESS)
+            int rcUtil = NvmlNative.DeviceGetUtilizationRates(entry.Handle, out var util);
+            if (rcUtil == NvmlNative.NVML_SUCCESS)
             {
                 load = util.Gpu;
+                anyCoreMetricSucceeded = true;
+            }
+            else if (IsFatalNvmlReturnCode(rcUtil))
+            {
+                fatalRc ??= rcUtil;
             }
 
-            bool needThisGpuDetail = includeDetails &&
+            bool needThisGpuDetail = includeDetails && !fatalRc.HasValue &&
                 (string.IsNullOrEmpty(targetDeviceId) || string.Equals(targetDeviceId, entry.Id, StringComparison.OrdinalIgnoreCase));
             GpuDetailInfo? detail = needThisGpuDetail ? SampleDetail(entry) : null;
 
@@ -264,6 +324,22 @@ public sealed class NvidiaGpuProvider : IDisposable
                 IsSleeping: false,
                 SourceNote: "NVML",
                 GpuDetail: detail));
+        }
+
+        if (fatalRc.HasValue)
+        {
+            ResetNvmlForReinit($"NVML 句柄失效 (rc={fatalRc.Value})，已重置并等待重连");
+        }
+        else if (sawAwakeGpu)
+        {
+            if (anyCoreMetricSucceeded)
+            {
+                _consecutiveAllFailTicks = 0;
+            }
+            else if (++_consecutiveAllFailTicks >= MaxConsecutiveAllFailTicks)
+            {
+                ResetNvmlForReinit($"NVML 连续 {MaxConsecutiveAllFailTicks} 次采集全部失败，已重置句柄等待自愈");
+            }
         }
 
         return results;

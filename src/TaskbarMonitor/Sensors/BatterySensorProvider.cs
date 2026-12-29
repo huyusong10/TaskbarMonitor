@@ -59,7 +59,8 @@ internal static class BatterySensorProvider
         try
         {
             using var searcher = new ManagementObjectSearcher(@"root\WMI", "SELECT ChargeRate, DischargeRate FROM BatteryStatus");
-            foreach (var obj in searcher.Get())
+            using var results = searcher.Get();
+            foreach (var obj in results)
             {
                 using (obj)
                 {

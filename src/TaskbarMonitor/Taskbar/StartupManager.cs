@@ -40,7 +40,11 @@ public static class StartupManager
             }
 
             string workDir = Path.GetDirectoryName(exePath) ?? string.Empty;
-            string userId = WindowsIdentity.GetCurrent().Name;
+            string userId;
+            using (var identity = WindowsIdentity.GetCurrent())
+            {
+                userId = identity.Name;
+            }
 
             // 关键配置说明：
             // 1. DisallowStartIfOnBatteries=false & StopIfGoingOnBatteries=false：确保笔记本不插电开机也能自启且拔电不退出
