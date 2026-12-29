@@ -1,60 +1,46 @@
 # TaskbarMonitor
 
-Windows 11 任务栏硬件监控常驻条，面向单屏或多屏办公场景，支持 CPU、内存（物理占用与提交页）、核显、独显与实时网速同屏常驻，以及左键展开详尽监测面板。
+TaskbarMonitor 是面向 Windows 11 办公场景的任务栏硬件监控常驻条，支持 CPU、内存（实际占用与提交页）、核显、独显与实时网速同屏显示，并可左键展开详尽监测面板。
 
-## 核心特性
+模块分层与降级边界见[全局架构](docs/architecture.md)，按任务定位源码见[仓库导航](docs/engineering/repository-map.md)，测试与双机验收见[验证手册](docs/engineering/verification.md)。
 
-- **通透融入 Win11 任务栏**：约 32% 柔光半透明玻璃槽与 1px 微高光过渡，随系统浅深色自动切换配色；支持右键一键切换停靠在**任务栏左下角**或**系统托盘左侧**，每列固定等宽、休眠不抖动。
-- **全项常驻与自由开关**：
-  - **CPU**：温度、封装功耗、最高核心频率、总负载与迷你负载条。
-  - **RAM**：物理实际占用、占用率、已提交页（Commit Charge）与双层迷你进度条。
-  - **双 GPU**：自动发现所有物理核显与独显（过滤虚拟屏），NVIDIA 走原生 `nvml.dll`，Intel 走 LHM IGCL/D3D；处于 D3 休眠时保持同宽灰调显示 `休眠 / 0W` 且不唤醒。
-  - **NET**：物理网卡优先统计实时下载与上传速度，自动排除 TUN/Clash/虚拟桥接网卡防止双算。
-  - 以上所有项目均可在右键原生菜单中按需勾选开关。
-- **左键点击展开详情面板**：展示 CPU 大小核频率与 60 秒温度功耗双线走势图、内存物理占用/可用/缓存/提交页/页面文件/内核池、各物理 GPU 显存/风扇/频率/视频引擎详情、实时网速及笔记本电池状态（台式机自动隐藏），收起时零额外采集开销。
-- **零托盘极简设计**：无系统托盘图标，直接右键常驻条弹出 Win11 原生系统菜单配置；禁止隐藏最后一项，且再次双击 `TaskbarMonitor.exe` 自动唤出并复位已有实例。
-- **全链路优雅降级**：缺独显、缺核显、缺物理网卡、缺 PawnIO 驱动或单个传感器缺失时自动降级展示（无 PawnIO 时仍由 Win32 原生接口保障 CPU 频率与负载正常显示），永不崩不留空框。
+## 运行与上手
 
-## 目录结构
-
-```text
-TaskbarMonitor/
-├── Directory.Build.props            # 统一版本、严格警告与确定性构建配置
-├── TaskbarMonitor.sln               # 解决方案文件
-├── assets/
-│   ├── logo.svg                     # 棱镜芯片矢量 Logo 源文件
-│   └── app.ico                      # 8 尺寸多帧高清图标（嵌入便携版 EXE）
-├── scripts/
-│   ├── generate-icon.ps1            # 矢量图标生成脚本
-│   ├── install-deps.cmd             # 新机依赖（PawnIO 与 .NET 10）一键安装
-│   └── publish.ps1                  # 一键测试与 Release 便携包打包脚本
-├── src/TaskbarMonitor/              # WPF 主程序
-│   ├── Formatting/                  # 显卡简称、品牌色分类与全套指标格式化
-│   ├── Infrastructure/              # 滚动日志
-│   ├── Models/                      # 配置与快照模型
-│   ├── Sensors/                     # CPU/GPU/内存/网速/电池与降级采集层
-│   ├── Taskbar/                     # Win32 互操作、左右锚定、原生菜单与计划任务自启
-│   └── UI/                          # 任务栏常驻条与点击展开详情浮层
-└── tests/TaskbarMonitor.Tests/      # xUnit 单元测试
-```
-
-## 环境要求
-
-- Windows 11 (x64)
-- [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)（开发编译需 .NET 10 SDK）
-- [PawnIO 驱动](https://github.com/namazso/PawnIO.Setup)：运行 `winget install -e --id namazso.PawnIO` 安装（未安装时仅 CPU 温度与功耗降级，其余全部正常）
-
-## 构建与发布
+要求 Windows 11 (x64) 与 [.NET 10 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/10.0)。如需读取 CPU 封装温度与封装功耗，安装微软签名驱动 [PawnIO](https://github.com/namazso/PawnIO.Setup)：
 
 ```powershell
-# 一键运行单元测试并打包便携版（输出到 publish\ 与 dist\）
+winget install -e --id namazso.PawnIO
+```
+
+未安装 PawnIO 时程序仍可正常启动，仅 CPU 温度与功耗降级为 `--`，CPU 频率、负载、内存、物理显卡与网速继续实时采集。新机可直接双击便携包内的 `首次使用-安装依赖.cmd` 一次补齐运行库与驱动。
+
+直接运行便携程序 `TaskbarMonitor.exe`，不驻留系统托盘图标：
+
+- **左键点击常驻条**：在任务栏正上方展开实时详情面板（CPU 大小核频率与 60 秒温度功耗走势、内存物理与提交页解剖、物理 GPU 显存/风扇/引擎详情、实时网速及笔记本电池态）；点击面板外任意位置或按 `Esc` 收起。
+- **右键点击常驻条**：打开 Windows 11 原生设置菜单，按需开关显示项、切换靠左（任务栏左下角）或靠右（系统托盘左侧）停靠、切换显示器、解锁拖动微调边距、设置高温阈值与开关计划任务静默提权自启。
+- **二次启动唤出**：已运行时再次双击 `TaskbarMonitor.exe`，会将现有实例复位到默认安全边距并前置显示。
+
+配置文件保存在 `%LocalAppData%\TaskbarMonitor\config.json`，本地滚动日志保存在 `%LocalAppData%\TaskbarMonitor\logs\app.log`。
+
+## 构建与打包
+
+本地开发与打包需安装 .NET 10 SDK，在仓库根目录运行：
+
+```powershell
+# 运行全量单元测试
+dotnet test TaskbarMonitor.sln -c Release
+
+# 一键执行测试并生成便携版目录（publish\）与便携压缩包（dist\）
 .\scripts\publish.ps1
 
-# 发布免装 .NET Runtime 的独立版
+# 目标机未装 .NET 10 Desktop Runtime 时，可输出独立运行版
 .\scripts\publish.ps1 -SelfContained
 ```
 
-## 配置文件与日志路径
+若调整了品牌矢量源 [assets/logo.svg](assets/logo.svg)，运行 `.\scripts\generate-icon.ps1` 重新生成多尺寸 [assets/app.ico](assets/app.ico) 后再打包。
 
-- 配置：`%LocalAppData%\TaskbarMonitor\config.json`
-- 日志：`%LocalAppData%\TaskbarMonitor\logs\app.log`
+## 文档地图
+
+- **协作与架构**：[协作约束与红线](AGENTS.md)、[全局架构](docs/architecture.md)
+- **工程手册**：[仓库导航](docs/engineering/repository-map.md)、[验证手册](docs/engineering/verification.md)
+- **经验知识库**：[知识库索引](docs/knowledge/README.md)（任务栏层级、GPU 休眠防唤醒、网速防重复统计、原生菜单与浮层焦点）

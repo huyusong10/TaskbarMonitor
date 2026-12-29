@@ -1,0 +1,34 @@
+# TaskbarMonitor 仓库导航
+
+协作红线见[根规则](../../AGENTS.md)，模块分层见[全局架构](../architecture.md)，回归验收见[验证手册](verification.md)。
+
+## 按研发任务找源码入口
+
+| 研发任务 | 优先查看 |
+| :--- | :--- |
+| 统一版本号、严格告警与静态分析开关 | [Directory.Build.props](../../Directory.Build.props)、[TaskbarMonitor.csproj](../../src/TaskbarMonitor/TaskbarMonitor.csproj) |
+| 显卡简称压缩、品牌色分类、指标与网速格式化 | [HardwareFormatter.cs](../../src/TaskbarMonitor/Formatting/HardwareFormatter.cs)、[HardwareFormatterTests.cs](../../tests/TaskbarMonitor.Tests/HardwareFormatterTests.cs) |
+| 配置持久化、参数钳位与停靠模式定义 | [AppConfig.cs](../../src/TaskbarMonitor/Models/AppConfig.cs)、[AppConfigTests.cs](../../tests/TaskbarMonitor.Tests/AppConfigTests.cs) |
+| 快照数据契约与 60 点历史结构 | [HardwareSnapshot.cs](../../src/TaskbarMonitor/Models/HardwareSnapshot.cs) |
+| CPU、Intel 核显、AMD GPU 采集与 Win32 CPU 降级 | [LhmHardwareProvider.cs](../../src/TaskbarMonitor/Sensors/LhmHardwareProvider.cs)、[Win32CpuFallback.cs](../../src/TaskbarMonitor/Sensors/Win32CpuFallback.cs) |
+| 物理显卡 D0/D3 电源态检测与虚拟屏过滤 | [DevicePowerMonitor.cs](../../src/TaskbarMonitor/Sensors/DevicePowerMonitor.cs) |
+| NVIDIA 独显原生 NVML 采集与按需详情 | [NvidiaGpuProvider.cs](../../src/TaskbarMonitor/Sensors/NvidiaGpuProvider.cs)、[NvmlNative.cs](../../src/TaskbarMonitor/Sensors/NvmlNative.cs) |
+| 内存物理占用、提交页、缓存与内核池采集 | [MemorySensorProvider.cs](../../src/TaskbarMonitor/Sensors/MemorySensorProvider.cs) |
+| 物理网卡网速采集与过滤驱动防翻倍 | [NetworkSensorProvider.cs](../../src/TaskbarMonitor/Sensors/NetworkSensorProvider.cs) |
+| 笔记本电池电量、续航与充放电功率 | [BatterySensorProvider.cs](../../src/TaskbarMonitor/Sensors/BatterySensorProvider.cs) |
+| 统一采样周期调度、历史缓冲与诊断摘要 | [HardwareMonitorService.cs](../../src/TaskbarMonitor/Sensors/HardwareMonitorService.cs) |
+| 多屏任务栏追踪、托盘左缘锚定、全屏避让与 Z-order 钩子 | [TaskbarTracker.cs](../../src/TaskbarMonitor/Taskbar/TaskbarTracker.cs)、[NativeMethods.cs](../../src/TaskbarMonitor/Taskbar/NativeMethods.cs) |
+| Windows 11 原生右键菜单与主题同步 | [NativeContextMenu.cs](../../src/TaskbarMonitor/Taskbar/NativeContextMenu.cs) |
+| 计划任务静默提权开机自启 | [StartupManager.cs](../../src/TaskbarMonitor/Taskbar/StartupManager.cs) |
+| 常驻条通透样式、固定槽宽、拖拽与点击联动 | [OverlayBarWindow.xaml](../../src/TaskbarMonitor/UI/OverlayBarWindow.xaml)、[OverlayBarWindow.xaml.cs](../../src/TaskbarMonitor/UI/OverlayBarWindow.xaml.cs) |
+| 点击展开详情面板与 60 秒走势图 | [DetailPopoverWindow.xaml](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml)、[DetailPopoverWindow.xaml.cs](../../src/TaskbarMonitor/UI/DetailPopoverWindow.xaml.cs) |
+| 应用生命周期、全局异常兜底、零托盘二次唤出与菜单装配 | [App.xaml.cs](../../src/TaskbarMonitor/App.xaml.cs)、[AppLogger.cs](../../src/TaskbarMonitor/Infrastructure/AppLogger.cs) |
+| 品牌矢量源与多尺寸可执行文件图标 | [logo.svg](../../assets/logo.svg)、[app.ico](../../assets/app.ico) |
+
+## `scripts/` 脚本登记表
+
+| 脚本路径 | 职责与调用方式 |
+| :--- | :--- |
+| [scripts/publish.ps1](../../scripts/publish.ps1) | 运行全量单元测试并将 `win-x64` Release 发布到 `publish\`，同步复制新机依赖脚本并生成 `dist\TaskbarMonitor-v<版本>-win-x64-<flavor>.zip`。支持 `-SelfContained`、`-SkipTests`、`-OutputDir`。 |
+| [scripts/generate-icon.ps1](../../scripts/generate-icon.ps1) | 使用 WPF 矢量渲染引擎按 [logo.svg](../../assets/logo.svg) 的 64×64 坐标系生成 8 尺寸高清 PNG-in-ICO（[app.ico](../../assets/app.ico)）。 |
+| [scripts/install-deps.cmd](../../scripts/install-deps.cmd) | 新机运行依赖一键安装批处理，调用 `winget` 安装 PawnIO 驱动与 `.NET 10 Desktop Runtime (x64)`，由 `publish.ps1` 自动打包进便携目录。 |
