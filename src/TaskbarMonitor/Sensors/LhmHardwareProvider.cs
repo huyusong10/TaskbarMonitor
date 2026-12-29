@@ -16,6 +16,7 @@ public sealed class LhmHardwareProvider : IDisposable
     private readonly Computer _computer;
     private readonly Win32CpuFallback _cpuFallback = new();
     private bool _opened;
+    private bool _disposed;
     private bool _gpuGroupEnabled;
     private float? _lastFallbackCpuLoad;
 
@@ -43,7 +44,7 @@ public sealed class LhmHardwareProvider : IDisposable
 
     public void Open()
     {
-        if (_opened) return;
+        if (_disposed || _opened) return;
 
         try
         {
@@ -82,7 +83,6 @@ public sealed class LhmHardwareProvider : IDisposable
     {
         var gpus = new List<DeviceMetrics>();
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var claimedAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DeviceMetrics? cpu = null;
 
         // 仅当存在至少一块处于活跃（非 D3）态的 Intel/AMD 物理显卡时，才延迟启用 LHM GPU 采集组
@@ -102,6 +102,7 @@ public sealed class LhmHardwareProvider : IDisposable
 
         if (_opened)
         {
+            var nonNvidiaHwList = new List<IHardware>();
             foreach (var hw in _computer.Hardware)
             {
                 if (hw.HardwareType == HardwareType.Cpu)
@@ -110,18 +111,44 @@ public sealed class LhmHardwareProvider : IDisposable
                 }
                 else if (_gpuGroupEnabled && hw.HardwareType is HardwareType.GpuIntel or HardwareType.GpuAmd)
                 {
-                    var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, claimedAdapterIds, includeGpuDetails, targetGpuId);
+                    nonNvidiaHwList.Add(hw);
+                }
+                // HardwareType.GpuNvidia 明确跳过，绝不调用 hw.Update()
+            }
+
+            if (nonNvidiaHwList.Count > 0)
+            {
+                // 两轮高置信配对：先完成全部按 InstanceId 或清洗商标后的名称精确/子串命中，再把剩余项按索引兜底，
+                // 彻底避免同厂商双卡按 PCI 总线逆序枚举时误把休眠独显配给活跃核显进而唤醒 D3 休眠卡
+                var descriptors = new (string Identifier, string Name, bool IsIntel)[nonNvidiaHwList.Count];
+                for (int i = 0; i < nonNvidiaHwList.Count; i++)
+                {
+                    descriptors[i] = (
+                        nonNvidiaHwList[i].Identifier.ToString(),
+                        nonNvidiaHwList[i].Name,
+                        nonNvidiaHwList[i].HardwareType == HardwareType.GpuIntel);
+                }
+
+                var assignedAdapters = AssignPhysicalAdapters(descriptors, physicalAdapters);
+                for (int i = 0; i < nonNvidiaHwList.Count; i++)
+                {
+                    var gpu = SampleNonNvidiaGpu(
+                        nonNvidiaHwList[i],
+                        assignedAdapters[i],
+                        physicalAdapters.Count > 0,
+                        includeGpuDetails,
+                        targetGpuId);
                     if (gpu is not null)
                     {
                         emittedIds.Add(gpu.Id);
                         gpus.Add(gpu);
                     }
                 }
-                // HardwareType.GpuNvidia 明确跳过，绝不调用 hw.Update()
             }
         }
 
-        // 处于 D3 休眠的 Intel/AMD 物理显卡直接依据 cfgmgr32 输出稳定休眠槽位，不触发 LHM 显卡组加载与硬件唤醒
+        // 处于 D3 休眠或暂未被 LHM 枚举到（如 LHM 初始化失败/热插拔/D3cold）的 Intel/AMD 物理显卡，
+        // 统一依据 cfgmgr32 输出稳定槽位，避免常驻条缺卡跳宽或触发硬件唤醒
         foreach (var adapter in physicalAdapters)
         {
             if (!adapter.IsIntel && !adapter.IsAmd) continue;
@@ -141,6 +168,20 @@ public sealed class LhmHardwareProvider : IDisposable
                     LoadPercent: 0f,
                     IsSleeping: true,
                     SourceNote: "CfgMgr (D3 休眠跳过 LHM 显卡组)"));
+            }
+            else
+            {
+                gpus.Add(new DeviceMetrics(
+                    Id: stableId,
+                    ShortName: HardwareFormatter.ShortenGpuName(adapter.FriendlyName),
+                    FullName: adapter.FriendlyName,
+                    IsGpu: true,
+                    TemperatureC: null,
+                    PowerW: null,
+                    ClockMHz: null,
+                    LoadPercent: null,
+                    IsSleeping: false,
+                    SourceNote: _opened ? "CfgMgr (活跃显卡等待传感器同步)" : StatusNote));
             }
         }
 
@@ -193,7 +234,7 @@ public sealed class LhmHardwareProvider : IDisposable
             if (s.SensorType != SensorType.Clock || !s.Value.HasValue) continue;
             if (s.Name.Contains("Bus", StringComparison.OrdinalIgnoreCase)) continue;
             float val = s.Value.Value;
-            if (val <= 0) continue;
+            if (!float.IsFinite(val) || val <= 0) continue;
 
             if (!maxCoreClock.HasValue || val > maxCoreClock.Value)
             {
@@ -286,13 +327,18 @@ public sealed class LhmHardwareProvider : IDisposable
 
     private static DeviceMetrics? SampleNonNvidiaGpu(
         IHardware gpuHw,
-        IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> physicalAdapters,
-        ISet<string> claimedAdapterIds,
+        DevicePowerMonitor.DisplayAdapterPowerInfo? matchedAdapter,
+        bool hasPhysicalAdapterInventory,
         bool includeDetails,
         string? targetGpuId)
     {
         bool isIntel = gpuHw.HardwareType == HardwareType.GpuIntel;
-        var matchedAdapter = MatchPhysicalAdapter(gpuHw.Identifier.ToString(), gpuHw.Name, physicalAdapters, isIntel, claimedAdapterIds);
+
+        // 若当前在位物理显卡列表已扫描到显卡（含其他厂商）但该 LHM 对象匹配不到任何在位同厂卡，说明外接卡已热拔出，跳过避免残留幽灵槽位
+        if (matchedAdapter is null && hasPhysicalAdapterInventory)
+        {
+            return null;
+        }
 
         string id = matchedAdapter is not null
             ? $"gpu:{matchedAdapter.InstanceId}"
@@ -350,6 +396,7 @@ public sealed class LhmHardwareProvider : IDisposable
             if (s.SensorType != SensorType.Load || !s.Value.HasValue) continue;
             if (!s.Name.StartsWith("D3D", StringComparison.OrdinalIgnoreCase)) continue;
             float val = s.Value.Value;
+            if (!float.IsFinite(val)) continue;
             if (!maxD3dLoad.HasValue || val > maxD3dLoad.Value) maxD3dLoad = val;
 
             if (needThisGpuDetail)
@@ -377,11 +424,11 @@ public sealed class LhmHardwareProvider : IDisposable
             float? fanPct = FindSensorValue(sensors, SensorType.Control, "GPU Fan");
 
             detail = new GpuDetailInfo(
-                VramUsedBytes: usedMb.HasValue ? (long)(usedMb.Value * 1024 * 1024) : null,
-                VramTotalBytes: totalMb.HasValue ? (long)(totalMb.Value * 1024 * 1024) : null,
+                VramUsedBytes: usedMb is >= 0f && float.IsFinite(usedMb.Value) ? (long)(usedMb.Value * 1024.0 * 1024.0) : null,
+                VramTotalBytes: totalMb is > 0f && float.IsFinite(totalMb.Value) ? (long)(totalMb.Value * 1024.0 * 1024.0) : null,
                 MemoryClockMHz: memClock,
                 PowerLimitW: null,
-                FanSpeedPercent: fanPct.HasValue ? (int)MathF.Round(fanPct.Value) : null,
+                FanSpeedPercent: fanPct is >= 0f && float.IsFinite(fanPct.Value) ? Math.Clamp((int)MathF.Round(fanPct.Value), 0, 100) : null,
                 VideoEncodePercent: null,
                 VideoDecodePercent: d3dDecode,
                 D3d3dPercent: d3d3d,
@@ -403,58 +450,88 @@ public sealed class LhmHardwareProvider : IDisposable
     }
 
     /// <summary>
-    /// 按单次采样内“已认领集合”一对一绑定 LHM 显卡与物理 PnP 显示适配器，
-    /// 彻底避免同厂商双显卡（AMD 核显+独显 / Intel 核显+Arc 独显）全部回落首张卡导致误唤醒 D3 休眠卡与槽位 ID 冲突。
+    /// 清洗设备名中的 (R)/(TM)/(C) 商标符并折叠连续空格，消除 Windows FriendlyName 与 LHM 名称字面差异
     /// </summary>
-    internal static DevicePowerMonitor.DisplayAdapterPowerInfo? MatchPhysicalAdapter(
-        string hardwareIdentifier,
-        string hardwareName,
-        IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters,
-        bool isIntel,
-        ISet<string> claimedInstanceIds)
+    internal static string NormalizeGpuMatchName(string? rawName)
     {
-        var unclaimed = adapters
-            .Where(a => (isIntel ? a.IsIntel : a.IsAmd) && !claimedInstanceIds.Contains(a.InstanceId))
-            .ToList();
-        if (unclaimed.Count == 0) return null;
+        if (string.IsNullOrWhiteSpace(rawName)) return string.Empty;
+        string cleaned = rawName
+            .Replace("(TM)", " ", StringComparison.OrdinalIgnoreCase)
+            .Replace("(R)", " ", StringComparison.OrdinalIgnoreCase)
+            .Replace("(C)", " ", StringComparison.OrdinalIgnoreCase)
+            .Replace("™", " ", StringComparison.Ordinal)
+            .Replace("®", " ", StringComparison.Ordinal);
+        return string.Join(' ', cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+    }
 
-        DevicePowerMonitor.DisplayAdapterPowerInfo? matched = null;
-        if (unclaimed.Count == 1)
-        {
-            matched = unclaimed[0];
-        }
-        else
-        {
-            string decodedId = Uri.UnescapeDataString(hardwareIdentifier).Replace('#', '\\');
-            matched = unclaimed.FirstOrDefault(a =>
-                          decodedId.Contains(a.InstanceId, StringComparison.OrdinalIgnoreCase))
-                      ?? unclaimed.FirstOrDefault(a =>
-                          a.FriendlyName.Equals(hardwareName, StringComparison.OrdinalIgnoreCase))
-                      ?? unclaimed.FirstOrDefault(a =>
-                          !string.IsNullOrWhiteSpace(hardwareName) && hardwareName.Length >= 4 &&
-                          (a.FriendlyName.Contains(hardwareName, StringComparison.OrdinalIgnoreCase) ||
-                           hardwareName.Contains(a.FriendlyName, StringComparison.OrdinalIgnoreCase)));
+    /// <summary>
+    /// 两轮一对一绑定 LHM 非 NVIDIA 显卡与物理 PnP 显示适配器：
+    /// 第 1 轮先完成全部高置信匹配（PnP InstanceId 或归一化名称精确/包含命中）；
+    /// 第 2 轮仅将未命中项分配给剩余未认领同厂商卡，防止 PCI 总线逆序枚举时模糊项抢走命名卡导致唤醒 D3 休眠卡。
+    /// </summary>
+    internal static DevicePowerMonitor.DisplayAdapterPowerInfo?[] AssignPhysicalAdapters(
+        IReadOnlyList<(string Identifier, string Name, bool IsIntel)> lhmGpus,
+        IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters)
+    {
+        var result = new DevicePowerMonitor.DisplayAdapterPowerInfo?[lhmGpus.Count];
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            if (matched is null)
+        // 第 1 轮：高置信度精准/归一化名称配对
+        for (int i = 0; i < lhmGpus.Count; i++)
+        {
+            var (id, name, isIntel) = lhmGpus[i];
+            var unclaimed = adapters
+                .Where(a => (isIntel ? a.IsIntel : a.IsAmd) && !claimed.Contains(a.InstanceId))
+                .ToList();
+            if (unclaimed.Count == 0) continue;
+
+            string decodedId = Uri.UnescapeDataString(id).Replace('#', '\\');
+            string normHwName = NormalizeGpuMatchName(name);
+
+            var highConfidence = unclaimed.FirstOrDefault(a =>
+                                     decodedId.Contains(a.InstanceId, StringComparison.OrdinalIgnoreCase))
+                                 ?? unclaimed.FirstOrDefault(a =>
+                                     !string.IsNullOrEmpty(normHwName) &&
+                                     NormalizeGpuMatchName(a.FriendlyName).Equals(normHwName, StringComparison.OrdinalIgnoreCase))
+                                 ?? unclaimed.FirstOrDefault(a =>
+                                     normHwName.Length >= 4 &&
+                                     (NormalizeGpuMatchName(a.FriendlyName).Contains(normHwName, StringComparison.OrdinalIgnoreCase) ||
+                                      normHwName.Contains(NormalizeGpuMatchName(a.FriendlyName), StringComparison.OrdinalIgnoreCase)));
+
+            if (highConfidence is not null)
             {
-                int slash = hardwareIdentifier.LastIndexOf('/');
-                if (slash >= 0 && int.TryParse(hardwareIdentifier[(slash + 1)..], out int hwIndex)
-                    && hwIndex >= 0 && hwIndex < unclaimed.Count)
-                {
-                    matched = unclaimed[hwIndex];
-                }
-                else
-                {
-                    matched = unclaimed[0];
-                }
+                result[i] = highConfidence;
+                claimed.Add(highConfidence.InstanceId);
             }
         }
 
-        if (matched is not null)
+        // 第 2 轮：对仍未匹配的 LHM 显卡在同厂商剩余未认领物理卡中按序号兜底
+        for (int i = 0; i < lhmGpus.Count; i++)
         {
-            claimedInstanceIds.Add(matched.InstanceId);
+            if (result[i] is not null) continue;
+
+            var (id, _, isIntel) = lhmGpus[i];
+            var unclaimed = adapters
+                .Where(a => (isIntel ? a.IsIntel : a.IsAmd) && !claimed.Contains(a.InstanceId))
+                .ToList();
+            if (unclaimed.Count == 0) continue;
+
+            DevicePowerMonitor.DisplayAdapterPowerInfo chosen;
+            int slash = id.LastIndexOf('/');
+            if (slash >= 0 && int.TryParse(id[(slash + 1)..], out int hwIndex) && hwIndex >= 0 && hwIndex < unclaimed.Count)
+            {
+                chosen = unclaimed[hwIndex];
+            }
+            else
+            {
+                chosen = unclaimed[0];
+            }
+
+            result[i] = chosen;
+            claimed.Add(chosen.InstanceId);
         }
-        return matched;
+
+        return result;
     }
 
     /// <summary>
@@ -480,7 +557,7 @@ public sealed class LhmHardwareProvider : IDisposable
     {
         foreach (var s in sensors)
         {
-            if (s.SensorType == type && s.Value.HasValue &&
+            if (s.SensorType == type && s.Value.HasValue && float.IsFinite(s.Value.Value) &&
                 s.Name.Equals(exactName, StringComparison.OrdinalIgnoreCase))
             {
                 return s.Value.Value;
@@ -493,7 +570,7 @@ public sealed class LhmHardwareProvider : IDisposable
     {
         foreach (var s in sensors)
         {
-            if (s.SensorType != type || !s.Value.HasValue) continue;
+            if (s.SensorType != type || !s.Value.HasValue || !float.IsFinite(s.Value.Value)) continue;
             if (!string.IsNullOrEmpty(excludeKeyword) &&
                 s.Name.Contains(excludeKeyword, StringComparison.OrdinalIgnoreCase))
             {
@@ -506,6 +583,7 @@ public sealed class LhmHardwareProvider : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         if (_opened)
         {
             try { _computer.Close(); } catch { }

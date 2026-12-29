@@ -85,7 +85,13 @@ internal sealed class TaskbarTracker : IDisposable
 
     private static MonitorTaskbarInfo? BuildInfo(IntPtr taskbarHwnd, bool isPrimary)
     {
-        if (!NativeMethods.GetWindowRect(taskbarHwnd, out var tbRect))
+        // 关闭多屏任务栏后 Shell_SecondaryTrayWnd 常被设为不可见而非销毁，副屏必须校验可见性防挂载到隐藏父窗失联
+        if (!isPrimary && !NativeMethods.IsWindowVisible(taskbarHwnd))
+        {
+            return null;
+        }
+
+        if (!NativeMethods.GetWindowRect(taskbarHwnd, out var tbRect) || tbRect.Width <= 0 || tbRect.Height <= 0)
         {
             return null;
         }

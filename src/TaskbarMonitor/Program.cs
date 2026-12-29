@@ -1,9 +1,13 @@
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using System.Windows.Media;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Ipc;
+
+// 便携版高权限进程默认仅从 System32 加载系统 P/Invoke DLL，阻断从 Downloads 等可写目录劫持非 KnownDLL 系统库
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace TaskbarMonitor;
 
@@ -59,8 +63,38 @@ internal static class Program
         return RunWpfUi(spawnedByElevatedParent: isUiMode);
     }
 
-    // 在不触发 WPF 类型加载的前提下探测已有 UI 实例并发送复位唤出信号
+    // 在不触发 WPF 类型加载的前提下探测已有 UI 实例（先查 ActivateEvent，再查单实例互斥量兜底启动间隙）
     private static bool TrySignalExistingUiWithoutWpf()
+    {
+        if (TrySignalActivateEvent()) return true;
+
+        try
+        {
+            if (Mutex.TryOpenExisting(@"Local\TaskbarMonitor_UI_SingleInstance_v2", out var existing))
+            {
+                existing.Dispose();
+                // 已有 UI 正在启动窗口内，短等其注册 ActivateEvent 后唤出
+                for (int i = 0; i < 10; i++)
+                {
+                    Thread.Sleep(50);
+                    if (TrySignalActivateEvent()) break;
+                }
+                return true;
+            }
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return true;
+        }
+        catch
+        {
+            // 忽略探测异常
+        }
+
+        return false;
+    }
+
+    private static bool TrySignalActivateEvent()
     {
         try
         {

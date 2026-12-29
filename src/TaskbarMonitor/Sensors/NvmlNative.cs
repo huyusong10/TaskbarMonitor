@@ -1,13 +1,44 @@
+using System.IO;
 using System.Runtime.InteropServices;
 
 namespace TaskbarMonitor.Sensors;
 
 /// <summary>
-/// 直接调用随 NVIDIA 驱动安装的 nvml.dll，原生支持 RTX 40/50 系显卡且无需内核驱动
+/// 直接调用随 NVIDIA 驱动安装的 nvml.dll，原生支持 RTX 40/50 系显卡且无需内核驱动。
+/// 通过自定义 DllImportResolver 仅允许从 System32 或 Program Files\NVIDIA Corporation\NVSMI 加载，阻断便携目录 DLL 劫持。
 /// </summary>
 internal static class NvmlNative
 {
     private const string NvmlDll = "nvml.dll";
+
+    static NvmlNative()
+    {
+        NativeLibrary.SetDllImportResolver(typeof(NvmlNative).Assembly, static (libraryName, _, _) =>
+        {
+            if (!libraryName.Equals(NvmlDll, StringComparison.OrdinalIgnoreCase))
+            {
+                return IntPtr.Zero;
+            }
+
+            string sysPath = Path.Combine(Environment.SystemDirectory, NvmlDll);
+            if (File.Exists(sysPath) && NativeLibrary.TryLoad(sysPath, out IntPtr sysHandle))
+            {
+                return sysHandle;
+            }
+
+            string nvsmiPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                "NVIDIA Corporation",
+                "NVSMI",
+                NvmlDll);
+            if (File.Exists(nvsmiPath) && NativeLibrary.TryLoad(nvsmiPath, out IntPtr nvsmiHandle))
+            {
+                return nvsmiHandle;
+            }
+
+            return IntPtr.Zero;
+        });
+    }
 
     public const int NVML_SUCCESS = 0;
     public const int NVML_ERROR_UNINITIALIZED = 1;

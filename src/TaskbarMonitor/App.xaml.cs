@@ -57,14 +57,28 @@ public partial class App : Application
         RegisterGlobalExceptionHandlers();
         NativeContextMenu.EnableSystemThemeMenus();
 
-        // 无托盘架构防失联：单实例互斥 + 再次双击 exe 唤出并复位已有实例
-        _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out bool createdNew);
+        // 无托盘架构防失联：单实例互斥 + 立即注册二次启动唤出事件（避免重型初始化窗口竞态）
+        bool createdNew;
+        try
+        {
+            _singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            SignalExistingInstanceToReveal();
+            Shutdown();
+            return;
+        }
+
         if (!createdNew)
         {
             SignalExistingInstanceToReveal();
             Shutdown();
             return;
         }
+
+        _appCts = new CancellationTokenSource();
+        StartActivateSignalListener(_appCts.Token);
 
         AppLogger.Info($"TaskbarMonitor UI 启动 (PID={Environment.ProcessId}, Admin={ProcessElevationHelper.IsCurrentProcessElevated()}, FromElevatedParent={_spawnedByElevatedParent})");
 
@@ -114,16 +128,17 @@ public partial class App : Application
 
         _sensorClient.SnapshotReceived += OnSnapshotReceived;
 
-        _appCts = new CancellationTokenSource();
-        StartActivateSignalListener(_appCts.Token);
-        _sensorClientTask = RunSensorClientAsync(_appCts.Token);
+        // 显式在线程池启动客户端状态机，彻底脱离 WPF DispatcherSynchronizationContext，
+        // 避免 UAC 提权阻塞 UI 线程及退出时 OnExit Wait(500) 发生 100% 上下文死锁
+        var appToken = _appCts.Token;
+        _sensorClientTask = Task.Run(() => RunSensorClientAsync(appToken), CancellationToken.None);
     }
 
     private async Task RunSensorClientAsync(CancellationToken ct)
     {
         try
         {
-            await _sensorClient.RunAsync(_spawnedByElevatedParent, _config.RefreshIntervalMs, ct);
+            await _sensorClient.RunAsync(_spawnedByElevatedParent, _config.RefreshIntervalMs, ct).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -235,20 +250,32 @@ public partial class App : Application
             _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
             _activateListenerTask = Task.Run(() =>
             {
-                WaitHandle[] handles = [_activateEvent, ct.WaitHandle];
-                while (!ct.IsCancellationRequested)
+                try
                 {
-                    int signaled = WaitHandle.WaitAny(handles);
-                    if (signaled != 0) break;
-
-                    AppLogger.Info("收到二次启动唤出信号，正在复位并重绘任务栏子窗");
-                    Dispatcher.BeginInvoke(() =>
+                    WaitHandle[] handles = [_activateEvent, ct.WaitHandle];
+                    while (!ct.IsCancellationRequested)
                     {
-                        _childHost.ForceRevealAndReset();
-                        AttachAndRenderBar(forceRender: true, refreshGeometry: true);
-                    });
+                        int signaled = WaitHandle.WaitAny(handles);
+                        if (signaled != 0) break;
+
+                        AppLogger.Info("收到二次启动唤出信号，正在复位并重绘任务栏子窗");
+                        Dispatcher.BeginInvoke(() =>
+                        {
+                            if (_childHost is null) return;
+                            _childHost.ForceRevealAndReset();
+                            AttachAndRenderBar(forceRender: true, refreshGeometry: true);
+                        });
+                    }
                 }
-            }, ct);
+                catch (ObjectDisposedException)
+                {
+                    // 退出清理期间等待句柄已释放
+                }
+                catch (OperationCanceledException)
+                {
+                    // 正常取消
+                }
+            }, CancellationToken.None);
         }
         catch (Exception ex)
         {

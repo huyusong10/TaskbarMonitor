@@ -357,7 +357,17 @@ public partial class DetailPopoverWindow : Window
             }
 
             UpdateLayout();
+            uint dpiBeforeMove = _hwnd != IntPtr.Zero ? NativeMethods.GetDpiForWindow(_hwnd) : 0;
             PositionAboveSlot(host, targetSlot, forceReposition: true, showWindow: false);
+
+            // 异 DPI 副屏首次弹出时，上方跨屏 SetWindowPos 会触发 WM_DPICHANGED 并按系统建议矩形改写坐标，
+            // 此时窗口尚未 Show（IsOpen=false），必须按新 DPI 再锚定一次后再 Show 彻底消除跨屏跳闪
+            if (_hwnd != IntPtr.Zero && NativeMethods.GetDpiForWindow(_hwnd) != dpiBeforeMove)
+            {
+                UpdateLayout();
+                PositionAboveSlot(host, targetSlot, forceReposition: true, showWindow: false);
+            }
+
             Show();
             _hasShownOnce = true;
         }
@@ -788,13 +798,23 @@ public partial class DetailPopoverWindow : Window
         }
         else if (loads.Count > 32)
         {
-            var twoRows = new StackPanel { Height = 44 };
-            int split = (loads.Count + 1) / 2;
-            twoRows.Children.Add(BuildCoreBarStrip(loads.Take(split).ToList(), ChartInnerWidthDip, 20));
-            var r2 = BuildCoreBarStrip(loads.Skip(split).ToList(), ChartInnerWidthDip, 20);
-            r2.Margin = new Thickness(0, 4, 0, 0);
-            twoRows.Children.Add(r2);
-            coreVisual = twoRows;
+            // 按线程总数自适应拆分 2~4 行，兼容 64C/128T 与 96C/192T 等超多核工作站不裁切右侧核心
+            int rowCount = loads.Count > 128 ? 4 : (loads.Count > 64 ? 3 : 2);
+            double rowGap = rowCount >= 3 ? 2.0 : 4.0;
+            double rowHeight = Math.Max(8.0, Math.Floor((44.0 - rowGap * (rowCount - 1)) / rowCount));
+            int perRow = (loads.Count + rowCount - 1) / rowCount;
+
+            var multiRows = new StackPanel { Height = 44 };
+            for (int r = 0; r < rowCount; r++)
+            {
+                int start = r * perRow;
+                if (start >= loads.Count) break;
+                int take = Math.Min(perRow, loads.Count - start);
+                var strip = BuildCoreBarStrip(loads.Skip(start).Take(take).ToList(), ChartInnerWidthDip, rowHeight);
+                if (r > 0) strip.Margin = new Thickness(0, rowGap, 0, 0);
+                multiRows.Children.Add(strip);
+            }
+            coreVisual = multiRows;
         }
         else
         {
@@ -890,7 +910,7 @@ public partial class DetailPopoverWindow : Window
         // 卡片 3（138 DIP）：锁定 5 行槽位的 Top 显存应用排行
         bool isNvidia = gpu.SourceNote?.Contains("NVML", StringComparison.OrdinalIgnoreCase) == true;
         string emptyHint = !isNvidia
-            ? "当前核显暂不支持进程级显存统计"
+            ? "当前显卡暂不支持进程级显存统计"
             : (snapshot.DetailScope == DetailSectionKind.Gpu ? "当前无活动图形或计算进程" : "正在统计显存进程...");
         ContentHost.Children.Add(BuildTopProcessCard("显存占用排行", "按应用聚合", gpu.GpuDetail?.TopProcesses, gpuBrush, emptyHint));
     }
@@ -955,10 +975,16 @@ public partial class DetailPopoverWindow : Window
             loadSeries = gpuHist.Select(h => h.LoadPercent).ToList();
             tempSeries = gpuHist.Select(h => h.TempC).ToList();
         }
-        else
+        else if (snapshot.Gpus.Count <= 1)
         {
             loadSeries = snapshot.History.Select(h => h.PrimaryGpuLoadPercent).ToList();
             tempSeries = snapshot.History.Select(h => h.PrimaryGpuTempC).ToList();
+        }
+        else
+        {
+            // 多卡场景下若专属历史暂未就绪，绝不借用 PrimaryGpu 历史混画其他显卡曲线
+            loadSeries = [];
+            tempSeries = [];
         }
 
         bool hasTemp = tempSeries.Any(v => v.HasValue);
@@ -1009,28 +1035,30 @@ public partial class DetailPopoverWindow : Window
         stack.Children.Add(vramBlock);
 
         // 底段 2x2 精炼小格（固定 68 DIP）
-        string powerText = d?.PowerLimitW is float pl && pl > 0 && gpu.PowerW.HasValue
+        string powerText = d?.PowerLimitW is float pl && float.IsFinite(pl) && pl > 0 && gpu.PowerW.HasValue
             ? $"{HardwareFormatter.FormatPowerValue(gpu.PowerW)} / {pl:0}W"
             : HardwareFormatter.FormatPower(gpu.PowerW);
         string coreClkText = HardwareFormatter.FormatClock(gpu.ClockMHz);
-        string memClkText = d?.MemoryClockMHz is float mc
+        string memClkText = d?.MemoryClockMHz is float mc && float.IsFinite(mc)
             ? $"{mc:0} MHz"
-            : (d?.D3d3dPercent is float d3d ? $"3D {d3d:0}%" : "--");
+            : (d?.D3d3dPercent is float d3d && float.IsFinite(d3d) ? $"3D {Math.Clamp(d3d, 0f, 100f):0}%" : "--");
 
         string fourthLabel;
         string fourthValue;
         if (d?.FanSpeedPercent is int fan)
         {
             fourthLabel = "风扇 / 编解码";
+            float safeEnc = d.VideoEncodePercent is float ev && float.IsFinite(ev) ? Math.Clamp(ev, 0f, 100f) : 0f;
+            float safeDec = d.VideoDecodePercent is float dv && float.IsFinite(dv) ? Math.Clamp(dv, 0f, 100f) : 0f;
             string encDec = d.VideoEncodePercent.HasValue || d.VideoDecodePercent.HasValue
-                ? $"  {d.VideoEncodePercent ?? 0:0}%/{d.VideoDecodePercent ?? 0:0}%"
+                ? $"  {safeEnc:0}%/{safeDec:0}%"
                 : string.Empty;
             fourthValue = $"{fan}%{encDec}";
         }
-        else if (d?.VideoDecodePercent is float dec)
+        else if (d?.VideoDecodePercent is float dec && float.IsFinite(dec))
         {
             fourthLabel = "视频解码";
-            fourthValue = $"{dec:0}%";
+            fourthValue = $"{Math.Clamp(dec, 0f, 100f):0}%";
         }
         else
         {
@@ -1237,16 +1265,19 @@ public partial class DetailPopoverWindow : Window
 
         // 顶段网卡摘要（固定 28 DIP + 6px 间距 = 34 DIP）
         var adpBlock = new StackPanel { Height = 28, Margin = new Thickness(0, 0, 0, 6) };
-        var leftGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        leftGroup.Children.Add(new Border
+        // 用 DockPanel 替代水平 StackPanel，确保长网卡名触发 CharacterEllipsis 省略号而不被硬截断
+        var leftGroup = new DockPanel { VerticalAlignment = VerticalAlignment.Center, LastChildFill = true };
+        var typePill = new Border
         {
             Background = _palette.PillBg,
             CornerRadius = new CornerRadius(3.5),
             Padding = new Thickness(5, 1, 5, 1),
             Margin = new Thickness(0, 0, 6, 0),
             Child = CreateText(adp?.InterfaceTypeLabel ?? "网络", 9.5, FontWeights.SemiBold, _palette.TextSub)
-        });
-        leftGroup.Children.Add(CreateText(adp?.Name ?? net.ActiveAdapterSummary, 11, FontWeights.SemiBold, _palette.TextMain, trim: true));
+        };
+        DockPanel.SetDock(typePill, Dock.Left);
+        leftGroup.Children.Add(typePill);
+        leftGroup.Children.Add(CreateText(adp?.Name ?? net.ActiveAdapterSummary, 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center, trim: true));
 
         var headRow = CreateSplitRow(
             leftGroup,
@@ -1365,8 +1396,8 @@ public partial class DetailPopoverWindow : Window
         int n = loads.Count;
         if (n == 0) return canvas;
 
-        double gap = n >= 24 ? 1.5 : 2.5;
-        double barW = Math.Max(3.0, (width - gap * (n - 1)) / n);
+        double gap = n >= 48 ? 1.0 : (n >= 24 ? 1.5 : 2.5);
+        double barW = Math.Max(1.0, (width - gap * (n - 1)) / n);
         double radius = Math.Min(2.0, barW / 2.2);
 
         for (int i = 0; i < n; i++)
@@ -1751,7 +1782,7 @@ public partial class DetailPopoverWindow : Window
 
     private Border BuildFullProgressBar(double ratio, Brush fillBrush, double height)
     {
-        double clamped = Math.Clamp(ratio, 0.0, 1.0);
+        double clamped = double.IsFinite(ratio) ? Math.Clamp(ratio, 0.0, 1.0) : 0.0;
         var grid = new Grid { Height = height };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, clamped), GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0001, 1.0 - clamped), GridUnitType.Star) });

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
@@ -17,11 +18,13 @@ internal sealed record LaunchedProcessInfo(int Pid, SafeProcessHandle ProcessHan
 internal static class ProcessElevationHelper
 {
     private const uint PROCESS_QUERY_INFORMATION = 0x0400;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     private const uint TOKEN_DUPLICATE = 0x0002;
     private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
     private const uint TOKEN_QUERY = 0x0008;
     private const uint TOKEN_ADJUST_DEFAULT = 0x0080;
     private const uint TOKEN_ADJUST_SESSIONID = 0x0100;
+    private const int TokenUserClass = 1;
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
     private const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
@@ -87,12 +90,36 @@ internal static class ProcessElevationHelper
         IntPtr hToken,
         uint dwLogonFlags,
         string? lpApplicationName,
-        string lpCommandLine,
+        [In, Out] char[] lpCommandLine,
         uint dwCreationFlags,
         IntPtr lpEnvironment,
         string? lpCurrentDirectory,
         ref STARTUPINFO lpStartupInfo,
         out PROCESS_INFORMATION lpProcessInformation);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(
+        IntPtr hProcess,
+        uint dwFlags,
+        [Out] char[] lpExeName,
+        ref uint lpdwSize);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(
+        IntPtr tokenHandle,
+        int tokenInformationClass,
+        IntPtr tokenInformation,
+        uint tokenInformationLength,
+        out uint returnLength);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ConvertSidToStringSidW(IntPtr pSid, out IntPtr ptrSid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LocalFree(IntPtr hMem);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -127,13 +154,98 @@ internal static class ProcessElevationHelper
     }
 
     /// <summary>
-    /// 构造仅授权当前登录用户 SID（GA）且附加 Medium 强制完整性标签（ML;;NW;;;ME）的 SDDL：
-    /// 允许同用户 Medium IL 的 UI 进程读写 High IL 采集进程创建的命名管道，同时阻断其他用户与 Low IL 沙箱进程。
+    /// 构造最小权限命名管道 SDDL：
+    /// - SY（SYSTEM）与 BA（Administrators）保留完全控制（GA）；
+    /// - 目标用户 SID 仅授予读写（GRGW），严禁授予 WRITE_DAC/WRITE_OWNER 等完全控制权；
+    /// - 附加 Medium 强制完整性标签（ML;;NW;;;ME），允许同用户 Medium IL UI 通信同时阻断 Low IL 沙箱。
     /// </summary>
     internal static string BuildCurrentUserMediumPipeSddl(string? explicitUserSid = null)
     {
         string sid = !string.IsNullOrWhiteSpace(explicitUserSid) ? explicitUserSid : GetCurrentUserSid();
-        return $"D:(A;;GA;;;{sid})S:(ML;;NW;;;ME)";
+        return $"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})S:(ML;;NW;;;ME)";
+    }
+
+    /// <summary>
+    /// 读取指定 PID 的完整可执行镜像路径，用于命名管道客户端身份校验与父进程防 PID 复用校验。
+    /// </summary>
+    internal static string? TryGetProcessImagePath(uint pid)
+    {
+        if (pid == 0) return null;
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) return null;
+
+        try
+        {
+            char[] buf = new char[1024];
+            uint cap = (uint)buf.Length;
+            return QueryFullProcessImageNameW(hProc, 0, buf, ref cap) ? new string(buf, 0, (int)cap) : null;
+        }
+        finally
+        {
+            _ = CloseHandle(hProc);
+        }
+    }
+
+    /// <summary>
+    /// 读取指定进程主令牌的用户 SID：用于标准用户通过管理员凭据跨账号 UAC 拉起 --sensor 时，
+    /// 由采集代理按真实 UI 用户 SID 构造会话管道名与最小 ACL，避免跨账号连管失败。
+    /// </summary>
+    internal static string? TryGetProcessUserSid(uint pid)
+    {
+        if (pid == 0) return null;
+        IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (hProc == IntPtr.Zero) return null;
+
+        try
+        {
+            if (!OpenProcessToken(hProc, TOKEN_QUERY, out IntPtr hToken)) return null;
+            try
+            {
+                _ = GetTokenInformation(hToken, TokenUserClass, IntPtr.Zero, 0, out uint needed);
+                if (needed == 0 || needed > 4096) return null;
+
+                IntPtr buf = Marshal.AllocHGlobal((int)needed);
+                try
+                {
+                    if (!GetTokenInformation(hToken, TokenUserClass, buf, needed, out _)) return null;
+                    IntPtr pSid = Marshal.ReadIntPtr(buf, 0); // TOKEN_USER.User.Sid
+                    if (pSid == IntPtr.Zero || !ConvertSidToStringSidW(pSid, out IntPtr pStrSid)) return null;
+                    try
+                    {
+                        return Marshal.PtrToStringUni(pStrSid);
+                    }
+                    finally
+                    {
+                        _ = LocalFree(pStrSid);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buf);
+                }
+            }
+            finally
+            {
+                _ = CloseHandle(hToken);
+            }
+        }
+        finally
+        {
+            _ = CloseHandle(hProc);
+        }
+    }
+
+    internal static bool IsSameExecutablePath(string? pathA, string? pathB)
+    {
+        if (string.IsNullOrWhiteSpace(pathA) || string.IsNullOrWhiteSpace(pathB)) return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(pathA), Path.GetFullPath(pathB), StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return string.Equals(pathA, pathB, StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     /// <summary>
@@ -186,13 +298,16 @@ internal static class ProcessElevationHelper
                 try
                 {
                     var si = new STARTUPINFO { cb = Marshal.SizeOf<STARTUPINFO>() };
-                    string cmdLine = string.IsNullOrWhiteSpace(arguments) ? $"\"{exePath}\"" : $"\"{exePath}\" {arguments}";
-                    string? workDir = System.IO.Path.GetDirectoryName(exePath);
+                    // Win32 CreateProcessWithTokenW 要求 lpCommandLine 为可原地修改且以 '\0' 结尾的字符缓冲，显式传 lpApplicationName 防路径歧义
+                    string cmdStr = string.IsNullOrWhiteSpace(arguments) ? $"\"{exePath}\"" : $"\"{exePath}\" {arguments}";
+                    char[] cmdLine = new char[cmdStr.Length + 1];
+                    cmdStr.CopyTo(0, cmdLine, 0, cmdStr.Length);
+                    string? workDir = Path.GetDirectoryName(exePath);
 
                     if (!CreateProcessWithTokenW(
                             hDupToken,
                             0,
-                            null,
+                            exePath,
                             cmdLine,
                             CREATE_UNICODE_ENVIRONMENT,
                             IntPtr.Zero,

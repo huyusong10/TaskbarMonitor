@@ -325,6 +325,7 @@ internal sealed class TaskbarBarRenderer
             _lastDpi = dpi;
             _lastBarHeightDip = barHeightDip;
             _dockBorder.Height = barHeightDip;
+            ApplyPanelPaddingAndScale(_config.BarStyle, barHeightDip);
 
             // 离屏 Visual 未挂在 HwndSource 下，必须显式同步 RootDpi 让 UseLayoutRounding 与 SnapsToDevicePixels
             // 对齐到目标显示器的真实物理像素网格（覆盖 125%/150%/175%/200%/225% 及混合多屏 DPI）
@@ -395,15 +396,34 @@ internal sealed class TaskbarBarRenderer
         RefreshActiveIndicators();
     }
 
+    /// <summary>
+    /// 统一单一真相源：按版式决定水平边距（Compact=6，其余=7），按条体高度决定垂直边距与紧凑任务栏等比缩放，
+    /// 确保 EnsureLayout 重建与 DPI/高度变更分支绝不互相覆写。
+    /// </summary>
+    private void ApplyPanelPaddingAndScale(TaskbarBarStyle style, double barHeightDip)
+    {
+        double hMargin = style == TaskbarBarStyle.Compact ? 6.0 : 7.0;
+        double vMargin = barHeightDip < BarHeightDip ? 1.0 : 2.0;
+        _devicesPanel.Margin = new Thickness(hMargin, vMargin, hMargin, vMargin);
+
+        double availableContentDip = Math.Max(20.0, barHeightDip - 2.0 - vMargin * 2.0);
+        double contentScale = availableContentDip < 32.0 ? Math.Clamp(availableContentDip / 32.0, 0.75, 1.0) : 1.0;
+        _devicesPanel.LayoutTransform = contentScale < 0.995
+            ? new ScaleTransform(contentScale, contentScale)
+            : Transform.Identity;
+    }
+
     private void RebuildHitRegions(double scale, int totalWidthPx)
     {
         var visualSlots = new List<(DetailSectionKind, string, string?, string, int, int)>(_slotEntries.Count);
         foreach (var entry in _slotEntries)
         {
-            var topLeftDip = entry.Container.TransformToAncestor(_dockBorder).Transform(new Point(0, 0));
-            double widthDip = entry.Container.ActualWidth > 0 ? entry.Container.ActualWidth : entry.Container.DesiredSize.Width;
-            int leftPx = Math.Clamp((int)Math.Round(topLeftDip.X * scale), 0, Math.Max(0, totalWidthPx - 1));
-            int rightPx = Math.Clamp((int)Math.Round((topLeftDip.X + widthDip) * scale), leftPx, Math.Max(0, totalWidthPx - 1));
+            var transform = entry.Container.TransformToAncestor(_dockBorder);
+            double localWidthDip = entry.Container.ActualWidth > 0 ? entry.Container.ActualWidth : entry.Container.DesiredSize.Width;
+            double leftDip = transform.Transform(new Point(0, 0)).X;
+            double rightDip = transform.Transform(new Point(localWidthDip, 0)).X;
+            int leftPx = Math.Clamp((int)Math.Round(leftDip * scale), 0, Math.Max(0, totalWidthPx - 1));
+            int rightPx = Math.Clamp((int)Math.Round(rightDip * scale), leftPx, Math.Max(0, totalWidthPx - 1));
             visualSlots.Add((entry.Kind, entry.SlotKey, entry.DeviceId, entry.Label, leftPx, rightPx));
         }
         _hitRegions = BuildSeamlessHitRegions(visualSlots, totalWidthPx);
@@ -574,10 +594,7 @@ internal sealed class TaskbarBarRenderer
         _separators.Clear();
         _slotEntries.Clear();
         _devicesPanel.Children.Clear();
-
-        _devicesPanel.Margin = style == TaskbarBarStyle.Compact
-            ? new Thickness(6, 2, 6, 2)
-            : new Thickness(7, 2, 7, 2);
+        ApplyPanelPaddingAndScale(style, _lastBarHeightDip > 0 ? _lastBarHeightDip : BarHeightDip);
 
         double sepMarginX = style == TaskbarBarStyle.Compact ? 4 : 5;
         bool hasPrevious = false;
@@ -802,7 +819,7 @@ internal sealed class TaskbarBarRenderer
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(tempBlock);
 
-        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(48) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
 
@@ -877,7 +894,7 @@ internal sealed class TaskbarBarRenderer
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(tempBlock);
 
-        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(30) });
 
@@ -1073,7 +1090,7 @@ internal sealed class TaskbarBarRenderer
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(usedBlock);
 
-        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(62) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
 
@@ -1145,7 +1162,7 @@ internal sealed class TaskbarBarRenderer
         topRow.Children.Add(badgeBorder);
         topRow.Children.Add(usedBlock);
 
-        var bottomRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
+        var bottomRow = new Grid { Height = 14, Margin = new Thickness(0, 1, 0, 0) };
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
         bottomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(26) });
 
@@ -1216,7 +1233,7 @@ internal sealed class TaskbarBarRenderer
         downRow.Children.Add(downArrow);
         downRow.Children.Add(downBlock);
 
-        var upRow = new Grid { Height = 16, Margin = new Thickness(0, 1, 0, 0) };
+        var upRow = new Grid { Height = 15, Margin = new Thickness(0, 1, 0, 0) };
         upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(arrowCol) });
         upRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(valueCol) });
 

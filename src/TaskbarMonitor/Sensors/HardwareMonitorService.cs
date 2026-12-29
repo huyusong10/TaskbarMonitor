@@ -46,6 +46,7 @@ public sealed class HardwareMonitorService : IDisposable
     {
         lock (_syncLock)
         {
+            if (_disposed) return;
             _lhmProvider.Open();
             _pdhCpuSampler.Initialize();
         }

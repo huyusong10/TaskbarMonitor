@@ -60,8 +60,10 @@ public sealed class DevicePowerMonitor
     private const uint CM_GETIDLIST_FILTER_CLASS = 0x00000200;
     private const uint CM_GETIDLIST_FILTER_PRESENT = 0x00000100;
     private const int CR_SUCCESS = 0;
+    private const int CR_BUFFER_SMALL = 0x0000001A;
 
     private readonly byte[] _powerBuf = new byte[128];
+    private readonly Dictionary<string, DevicePowerState> _lastPowerStates = new(StringComparer.OrdinalIgnoreCase);
     private List<CachedAdapter> _cachedAdapters = [];
     private bool _hasScanned;
 
@@ -98,16 +100,23 @@ public sealed class DevicePowerMonitor
         bool rescanned = false;
         if (!_hasScanned || forceRescan)
         {
-            _cachedAdapters = ScanPhysicalAdapters();
-            _hasScanned = true;
-            rescanned = true;
+            if (TryScanPhysicalAdapters(out var scanned))
+            {
+                _cachedAdapters = scanned;
+                _hasScanned = true;
+                rescanned = true;
+            }
+            else if (!_hasScanned)
+            {
+                _hasScanned = true;
+            }
         }
 
         var result = new List<DisplayAdapterPowerInfo>(_cachedAdapters.Count);
         bool anyHandleFailed = false;
         foreach (var item in _cachedAdapters)
         {
-            var state = ReadPowerState(item.DevInst, out bool ok);
+            var state = ReadPowerStateWithFallback(item.DevInst, item.InstanceId, out bool ok);
             if (!ok) anyHandleFailed = true;
             result.Add(new DisplayAdapterPowerInfo(
                 item.InstanceId,
@@ -118,13 +127,13 @@ public sealed class DevicePowerMonitor
         }
 
         // 显卡驱动重置或外接显卡热插拔会使旧 devInst 失效，检测到读取失败时立即自愈重扫一次
-        if (anyHandleFailed && !rescanned)
+        if (anyHandleFailed && !rescanned && TryScanPhysicalAdapters(out var refreshed))
         {
-            _cachedAdapters = ScanPhysicalAdapters();
+            _cachedAdapters = refreshed;
             result.Clear();
             foreach (var item in _cachedAdapters)
             {
-                var state = ReadPowerState(item.DevInst, out _);
+                var state = ReadPowerStateWithFallback(item.DevInst, item.InstanceId, out _);
                 result.Add(new DisplayAdapterPowerInfo(
                     item.InstanceId,
                     item.FriendlyName,
@@ -137,21 +146,32 @@ public sealed class DevicePowerMonitor
         return result;
     }
 
-    private static List<CachedAdapter> ScanPhysicalAdapters()
+    private static bool TryScanPhysicalAdapters(out List<CachedAdapter> list)
     {
-        var list = new List<CachedAdapter>();
-
+        list = [];
         uint flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
-        if (CM_Get_Device_ID_List_SizeW(out uint listLen, DisplayClassGuidString, flags) != CR_SUCCESS || listLen <= 1)
+        char[]? buffer = null;
+
+        // 热插拔期间设备列表长度可能瞬态增长返回 CR_BUFFER_SMALL，最多重试 3 次，失败时保留旧缓存不清空显卡列表
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            return list;
+            if (CM_Get_Device_ID_List_SizeW(out uint listLen, DisplayClassGuidString, flags) != CR_SUCCESS)
+            {
+                return false;
+            }
+            if (listLen <= 1)
+            {
+                return true;
+            }
+
+            buffer = new char[listLen];
+            int rc = CM_Get_Device_ID_ListW(DisplayClassGuidString, buffer, listLen, flags);
+            if (rc == CR_SUCCESS) break;
+            if (rc != CR_BUFFER_SMALL) return false;
+            buffer = null;
         }
 
-        char[] buffer = new char[listLen];
-        if (CM_Get_Device_ID_ListW(DisplayClassGuidString, buffer, listLen, flags) != CR_SUCCESS)
-        {
-            return list;
-        }
+        if (buffer is null) return false;
 
         int start = 0;
         for (int i = 0; i < buffer.Length; i++)
@@ -183,10 +203,10 @@ public sealed class DevicePowerMonitor
             list.Add(new CachedAdapter(devInst, instanceId, name, bus, pciDev));
         }
 
-        return list;
+        return true;
     }
 
-    private DevicePowerState ReadPowerState(uint devInst, out bool succeeded)
+    private DevicePowerState ReadPowerStateWithFallback(uint devInst, string instanceId, out bool succeeded)
     {
         uint size = (uint)_powerBuf.Length;
         if (CM_Get_DevNode_PropertyW(devInst, in DEVPKEY_Device_PowerData, out _, _powerBuf, ref size, 0) == CR_SUCCESS
@@ -194,15 +214,19 @@ public sealed class DevicePowerMonitor
         {
             succeeded = true;
             uint raw = BitConverter.ToUInt32(_powerBuf, 4);
-            if (raw <= 4)
+            var parsed = raw <= 4 ? (DevicePowerState)raw : DevicePowerState.Unspecified;
+            if (parsed != DevicePowerState.Unspecified)
             {
-                return (DevicePowerState)raw;
+                _lastPowerStates[instanceId] = parsed;
             }
-            return DevicePowerState.Unspecified;
+            return parsed;
         }
 
         succeeded = false;
-        return DevicePowerState.Unspecified;
+        // 若该显卡此前已知处于 D3 休眠态，瞬态读取失败时保守维持 D3 判定，绝不误判为活跃态触发 NVML/LHM 唤醒
+        return _lastPowerStates.TryGetValue(instanceId, out var prev) && prev >= DevicePowerState.D3
+            ? prev
+            : DevicePowerState.Unspecified;
     }
 
     private static uint? GetUInt32Property(uint devInst, DevPropKey key)

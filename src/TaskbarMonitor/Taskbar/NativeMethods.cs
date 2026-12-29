@@ -29,9 +29,13 @@ internal static class NativeMethods
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
     public const uint WM_RBUTTONUP = 0x0205;
+    public const uint WM_MBUTTONDOWN = 0x0207;
     public const uint WM_CAPTURECHANGED = 0x0215;
     public const uint WM_DPICHANGED_AFTERPARENT = 0x02E3;
+
+    public const int SM_SWAPBUTTON = 23;
 
     public const int IDC_ARROW = 32512;
     public const byte AC_SRC_OVER = 0x00;
@@ -208,6 +212,9 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     public static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    public static extern int GetSystemMetrics(int nIndex);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

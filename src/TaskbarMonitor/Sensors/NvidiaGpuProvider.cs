@@ -13,11 +13,14 @@ namespace TaskbarMonitor.Sensors;
 public sealed class NvidiaGpuProvider : IDisposable
 {
     private const long InitRetryCooldownMs = 15_000;
+    private const long HotplugReinitCooldownMs = 10_000;
     private const int MaxConsecutiveAllFailTicks = 3;
 
     private readonly List<GpuEntry> _entries = [];
     private bool _initialized;
     private long _lastInitFailureTickMs;
+    private long _lastHotplugReinitTickMs;
+    private string _lastInitializedTopologySig = string.Empty;
     private int _consecutiveAllFailTicks;
     private string? _lastLoggedFailure;
 
@@ -91,12 +94,7 @@ public sealed class NvidiaGpuProvider : IDisposable
                 return;
             }
 
-            _initialized = true;
-            _lastInitFailureTickMs = 0;
-            _consecutiveAllFailTicks = 0;
-            _lastLoggedFailure = null;
-            _entries.Clear();
-
+            var newEntries = new List<GpuEntry>((int)count);
             byte[] nameBuf = new byte[128];
             for (uint i = 0; i < count; i++)
             {
@@ -126,7 +124,7 @@ public sealed class NvidiaGpuProvider : IDisposable
                 var matchedAdapter = MatchNvidiaAdapter(nvAdapters, bus, dev);
                 string id = BuildStableGpuId(matchedAdapter, domain, bus, dev, i);
 
-                _entries.Add(new GpuEntry
+                newEntries.Add(new GpuEntry
                 {
                     Id = id,
                     InstanceId = matchedAdapter?.InstanceId,
@@ -137,6 +135,22 @@ public sealed class NvidiaGpuProvider : IDisposable
                     Handle = handle
                 });
             }
+
+            // 驱动 TDR 恢复瞬间可能出现 count>0 但全部 DeviceGetHandleByIndex 失败，绝不置 _initialized=true 永久锁死为空
+            if (newEntries.Count == 0)
+            {
+                try { _ = NvmlNative.Shutdown(); } catch { }
+                RecordInitFailure("NVML 未获取到有效显卡句柄，将在冷却后重试");
+                return;
+            }
+
+            _entries.Clear();
+            _entries.AddRange(newEntries);
+            _initialized = true;
+            _lastInitFailureTickMs = 0;
+            _lastInitializedTopologySig = BuildNvidiaTopologySignature(nvAdapters);
+            _consecutiveAllFailTicks = 0;
+            _lastLoggedFailure = null;
 
             StatusNote = $"NVML 就绪 ({_entries.Count} 张卡)";
             AppLogger.Info(StatusNote);
@@ -191,10 +205,27 @@ public sealed class NvidiaGpuProvider : IDisposable
         uint? pciBus,
         uint? pciDevice)
     {
-        return nvAdapters.FirstOrDefault(a =>
-                   pciBus.HasValue && a.PciBus == pciBus &&
-                   (!pciDevice.HasValue || !a.PciDevice.HasValue || a.PciDevice == pciDevice))
-               ?? (nvAdapters.Count == 1 ? nvAdapters[0] : null);
+        if (pciBus.HasValue)
+        {
+            var byPci = nvAdapters.FirstOrDefault(a =>
+                a.PciBus == pciBus &&
+                (!pciDevice.HasValue || !a.PciDevice.HasValue || a.PciDevice == pciDevice));
+            if (byPci is not null) return byPci;
+
+            // 若仅存在一张 N 卡且 cfgmgr32 未能读取其 BusNumber，允许单卡兜底避免产生重复槽位
+            return nvAdapters.Count == 1 && !nvAdapters[0].PciBus.HasValue ? nvAdapters[0] : null;
+        }
+
+        // 仅当未拿到 PCI 总线号时才允许单卡兜底，防止拔出外接显卡后错误借用休眠主卡状态生成幽灵槽位
+        return nvAdapters.Count == 1 ? nvAdapters[0] : null;
+    }
+
+    private static string BuildNvidiaTopologySignature(List<DevicePowerMonitor.DisplayAdapterPowerInfo> nvAdapters)
+    {
+        if (nvAdapters.Count == 0) return string.Empty;
+        return string.Join('|', nvAdapters
+            .OrderBy(a => a.InstanceId, StringComparer.OrdinalIgnoreCase)
+            .Select(a => $"{a.InstanceId}:{(a.IsSleeping ? 'S' : 'A')}"));
     }
 
     internal static string BuildStableGpuId(
@@ -222,10 +253,40 @@ public sealed class NvidiaGpuProvider : IDisposable
         bool includeDetails = false,
         string? targetDeviceId = null)
     {
+        var nvAdapters = adapters.Where(a => a.IsNvidia).ToList();
+
+        // 仅在 cfgmgr32 在位拓扑相对上次成功初始化发生真实变化且冷却已过时触发重枚举，
+        // 独立维护 _lastHotplugReinitTickMs（不被 EnsureInitialized 清零），彻底杜绝双 API 差异导致 1Hz 无限重启 NVML
+        if (_initialized)
+        {
+            string currentTopo = BuildNvidiaTopologySignature(nvAdapters);
+            if (!string.Equals(currentTopo, _lastInitializedTopologySig, StringComparison.Ordinal))
+            {
+                long now = Environment.TickCount64;
+                if (_lastHotplugReinitTickMs == 0 || now - _lastHotplugReinitTickMs >= HotplugReinitCooldownMs)
+                {
+                    bool hasNewAwakeCard = nvAdapters.Any(a => !a.IsSleeping && _entries.All(e =>
+                        !string.Equals(e.InstanceId, a.InstanceId, StringComparison.OrdinalIgnoreCase)));
+                    bool hasUnpluggedCard = _entries.Any(e => !string.IsNullOrEmpty(e.InstanceId) && nvAdapters.All(a =>
+                        !string.Equals(a.InstanceId, e.InstanceId, StringComparison.OrdinalIgnoreCase)));
+
+                    if (hasNewAwakeCard || hasUnpluggedCard)
+                    {
+                        _lastHotplugReinitTickMs = now;
+                        ResetNvmlForReinit("检测到 NVIDIA 显卡热插拔变更，正在重新枚举 NVML 设备");
+                        _lastInitFailureTickMs = 0; // 允许立即重初始化一次，后续受 _lastHotplugReinitTickMs 10 秒冷却保护
+                    }
+                    else
+                    {
+                        _lastInitializedTopologySig = currentTopo;
+                    }
+                }
+            }
+        }
+
         EnsureInitialized(adapters);
         var results = new List<DeviceMetrics>(Math.Max(_entries.Count, adapters.Count));
         var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var nvAdapters = adapters.Where(a => a.IsNvidia).ToList();
         bool sawAwakeGpu = false;
         bool anyCoreMetricSucceeded = false;
         int? fatalRc = null;

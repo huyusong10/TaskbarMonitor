@@ -118,7 +118,7 @@ public static partial class HardwareFormatter
 
     public static TemperatureAlertLevel GetTemperatureAlertLevel(float? tempC, int warningThresholdC)
     {
-        if (!tempC.HasValue || float.IsNaN(tempC.Value)) return TemperatureAlertLevel.Normal;
+        if (!tempC.HasValue || !float.IsFinite(tempC.Value)) return TemperatureAlertLevel.Normal;
         if (tempC.Value >= warningThresholdC + 10) return TemperatureAlertLevel.Danger;
         if (tempC.Value >= warningThresholdC) return TemperatureAlertLevel.Warning;
         return TemperatureAlertLevel.Normal;
@@ -141,7 +141,7 @@ public static partial class HardwareFormatter
 
     public static string FormatClockValue(float? clockMHz)
     {
-        if (!clockMHz.HasValue || float.IsNaN(clockMHz.Value) || clockMHz.Value <= 10f)
+        if (!clockMHz.HasValue || !float.IsFinite(clockMHz.Value) || clockMHz.Value <= 10f)
         {
             return "--";
         }

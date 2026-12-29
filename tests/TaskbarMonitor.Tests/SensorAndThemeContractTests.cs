@@ -5,6 +5,7 @@ using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Ipc;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
+using TaskbarMonitor.Taskbar;
 using TaskbarMonitor.UI;
 using Xunit;
 
@@ -107,7 +108,8 @@ public sealed class SensorAndThemeContractTests
     public void PipeSddl_RestrictsToCurrentUserSidAndMediumIntegrityLabel()
     {
         string sddl = ProcessElevationHelper.BuildCurrentUserMediumPipeSddl("S-1-5-21-100-200-300-1001");
-        Assert.Equal("D:(A;;GA;;;S-1-5-21-100-200-300-1001)S:(ML;;NW;;;ME)", sddl);
+        Assert.Equal("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-100-200-300-1001)S:(ML;;NW;;;ME)", sddl);
+        Assert.DoesNotContain("GA;;;S-1-5-21", sddl, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -472,18 +474,24 @@ public sealed class SensorAndThemeContractTests
             PowerState: DevicePowerMonitor.DevicePowerState.D3);
 
         var adapters = new[] { igpu, dgpu };
-        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var lhmOrder = new (string Identifier, string Name, bool IsIntel)[]
+        {
+            ("/gpu-amd/0", "Radeon Graphics", false),
+            ("/gpu-amd/1", "Radeon RX 7800 XT", false)
+        };
 
-        // 即使两张卡在 LHM 中的名称与 FriendlyName 不完全一致，也不得重复绑定到首张 D0 核显
-        var first = LhmHardwareProvider.MatchPhysicalAdapter("/gpu-amd/0", "Radeon Graphics", adapters, isIntel: false, claimed);
-        var second = LhmHardwareProvider.MatchPhysicalAdapter("/gpu-amd/1", "Radeon RX 7800 XT", adapters, isIntel: false, claimed);
+        // 1. 常规顺序 [igpu, dgpu]
+        var forward = LhmHardwareProvider.AssignPhysicalAdapters(lhmOrder, adapters);
+        Assert.Equal(igpu.InstanceId, forward[0]?.InstanceId);
+        Assert.Equal(dgpu.InstanceId, forward[1]?.InstanceId);
+        Assert.True(forward[1]!.IsSleeping);
 
-        Assert.NotNull(first);
-        Assert.NotNull(second);
-        Assert.NotEqual(first.InstanceId, second.InstanceId);
-        Assert.Equal(igpu.InstanceId, first.InstanceId);
-        Assert.Equal(dgpu.InstanceId, second.InstanceId);
-        Assert.True(second.IsSleeping);
+        // 2. 真实 PCI 总线逆序 [dgpu(Bus 3, D3), igpu(Bus 12, D0)]：清洗 (TM) 后仍能精准匹配，绝不把休眠独显错配给活跃核显
+        var reversed = LhmHardwareProvider.AssignPhysicalAdapters(lhmOrder, [dgpu, igpu]);
+        Assert.Equal(igpu.InstanceId, reversed[0]?.InstanceId);
+        Assert.Equal(dgpu.InstanceId, reversed[1]?.InstanceId);
+        Assert.False(reversed[0]!.IsSleeping);
+        Assert.True(reversed[1]!.IsSleeping);
     }
 
     [Fact]
@@ -506,5 +514,87 @@ public sealed class SensorAndThemeContractTests
             gpuMemTotalMb: 16384f);
         Assert.Equal(6144f, dgpuUsed);
         Assert.Equal(16384f, dgpuTotal);
+    }
+
+    [Fact]
+    public void SensorPipeProtocol_PreservesRequestIdAcrossCommandAndResponse()
+    {
+        var cmd = new SensorPipeCommand("startup", StartupEnable: true, RequestId: 42);
+        var restoredCmd = SensorPipeProtocol.DeserializeCommand(SensorPipeProtocol.SerializeCommand(cmd));
+        Assert.Equal(42, restoredCmd?.RequestId);
+
+        var msg = new SensorPipeMessage("startup_result", StartupEnabled: true, StartupOk: true, RequestId: 42);
+        var restoredMsg = SensorPipeProtocol.DeserializeMessage(SensorPipeProtocol.SerializeMessage(msg));
+        Assert.Equal(42, restoredMsg?.RequestId);
+    }
+
+    [Fact]
+    public void StartupManager_BuildTaskXml_EscapesSpecialCharactersAndSetsBatterySafeFlags()
+    {
+        string xml = StartupManager.BuildTaskXml(@"C:\Program Files\My&App\TaskbarMonitor.exe", @"C:\Program Files\My&App", @"DOMAIN\User<1>");
+        Assert.Contains("My&amp;App", xml, StringComparison.Ordinal);
+        Assert.Contains("User&lt;1&gt;", xml, StringComparison.Ordinal);
+        Assert.Contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>", xml, StringComparison.Ordinal);
+        Assert.Contains("<RunLevel>HighestAvailable</RunLevel>", xml, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HardwareFormatter_NonFiniteValues_ReturnSafeFallbacksAndNormalAlert()
+    {
+        Assert.Equal("--", HardwareFormatter.FormatClockValue(float.PositiveInfinity));
+        Assert.Equal("--", HardwareFormatter.FormatClockValue(float.NaN));
+        Assert.Equal(TemperatureAlertLevel.Normal, HardwareFormatter.GetTemperatureAlertLevel(float.PositiveInfinity, 80));
+        Assert.Equal(TemperatureAlertLevel.Normal, HardwareFormatter.GetTemperatureAlertLevel(float.NaN, 80));
+    }
+
+    [Fact]
+    public void NvidiaGpuProvider_MatchNvidiaAdapter_DoesNotBorrowSleepingSiblingWhenPciMissingFromActiveList()
+    {
+        var sleeping4050 = new DevicePowerMonitor.DisplayAdapterPowerInfo(
+            InstanceId: @"PCI\VEN_10DE&DEV_28A1\1",
+            FriendlyName: "NVIDIA GeForce RTX 4050 Laptop GPU",
+            PciBus: 1,
+            PciDevice: 0,
+            PowerState: DevicePowerMonitor.DevicePowerState.D3);
+
+        // 外接 RTX 4080 (Bus 9) 拔出后，绝不可误匹配到休眠中的 RTX 4050 (Bus 1)
+        var unmatched = NvidiaGpuProvider.MatchNvidiaAdapter([sleeping4050], pciBus: 9, pciDevice: 0);
+        Assert.Null(unmatched);
+
+        // 仅在未知 PCI 总线或唯一在位卡自身缺失 BusNumber 时才允许单卡兜底
+        var fallback = NvidiaGpuProvider.MatchNvidiaAdapter([sleeping4050], pciBus: null, pciDevice: null);
+        Assert.Equal(sleeping4050.InstanceId, fallback?.InstanceId);
+
+        var noBusCard = sleeping4050 with { PciBus = null, PciDevice = null };
+        var noBusFallback = NvidiaGpuProvider.MatchNvidiaAdapter([noBusCard], pciBus: 1, pciDevice: 0);
+        Assert.Equal(noBusCard.InstanceId, noBusFallback?.InstanceId);
+    }
+
+    [Fact]
+    public void StartupManager_BuildScopedTaskName_IsolatesMultiAdminUsers()
+    {
+        string taskA = StartupManager.BuildScopedTaskName("S-1-5-21-100-200-300-1001");
+        string taskB = StartupManager.BuildScopedTaskName("S-1-5-21-100-200-300-1002");
+        Assert.NotEqual(taskA, taskB);
+        Assert.StartsWith("TaskbarMonitor_AutoStart_", taskA, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TaskbarChildHost_ComputeMaxOffsetPx_SubtractsTrayAreaOnRightDock()
+    {
+        var tb = new TaskbarTracker.MonitorTaskbarInfo(
+            DeviceName: @"\\.\DISPLAY1",
+            IsPrimary: true,
+            MonitorHandle: IntPtr.Zero,
+            TaskbarHandle: IntPtr.Zero,
+            MonitorRectPx: new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 },
+            MonitorWorkAreaPx: new NativeMethods.RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1032 },
+            TaskbarRectPx: new NativeMethods.RECT { Left = 0, Top = 1032, Right = 1920, Bottom = 1080 },
+            TrayAreaLeftPx: 1620,
+            Dpi: 96);
+
+        Assert.Equal(1320, TaskbarChildHost.ComputeMaxOffsetPx(tb, TaskbarDockAlignment.Left, widthPx: 600));
+        // 靠右停靠：托盘左缘 1620 - 宽 600 = 1020（严格扣除 300px 托盘区，无死区累积）
+        Assert.Equal(1020, TaskbarChildHost.ComputeMaxOffsetPx(tb, TaskbarDockAlignment.Right, widthPx: 600));
     }
 }

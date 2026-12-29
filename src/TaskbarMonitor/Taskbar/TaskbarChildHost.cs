@@ -174,6 +174,12 @@ internal sealed class TaskbarChildHost : IDisposable
             0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
 
+        // 新建 WS_EX_LAYERED 子窗在收到首次 UpdateLayeredWindow 前完全不可见；若已有有效离屏缓冲立即补贴一帧防隐身
+        if (_dibWidth > 0 && _dibHeight > 0 && _dibBits != IntPtr.Zero && _memDc != IntPtr.Zero)
+        {
+            CommitLayeredFrame(tb, _dibWidth, _dibHeight);
+        }
+
         AppLogger.Info($"已将纯 Win32 分层子窗挂载至任务栏 (child=0x{_childHwnd:X}, parent=0x{_parentTaskbarHwnd:X}, mon={tb.DeviceName})");
         return true;
     }
@@ -237,9 +243,9 @@ internal sealed class TaskbarChildHost : IDisposable
     }
 
     /// <summary>
-    /// 判断用户此刻或刚过去 220ms 内正在与任务栏常驻条进行鼠标点击交互。
-    /// 必须同时满足光标位于常驻条矩形内，且当前处于按下状态或前景窗口就是宿主任务栏，
-    /// 既防止跨线程 WM_ACTIVATE(WA_INACTIVE) 误关快速切区，又杜绝点击其他应用或按 Win/Alt+Tab 时误吞失活导致浮层常驻卡死。
+    /// 判断用户此刻或刚过去 220ms 内正在用逻辑主鼠标键点击任务栏常驻条。
+    /// 不放行右键与中键（右键按下即刻关闭浮层），且兼容系统左右手鼠标交换（SM_SWAPBUTTON），
+    /// 彻底杜绝右键按住移出常驻条松开后浮层陷入失活顶层僵尸死态。
     /// </summary>
     public bool IsPointerClickingOnBar()
     {
@@ -258,9 +264,10 @@ internal sealed class TaskbarChildHost : IDisposable
             return true;
         }
 
-        bool buttonDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
-                       || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RBUTTON) & 0x8000) != 0;
-        return buttonDown;
+        int primaryVk = NativeMethods.GetSystemMetrics(NativeMethods.SM_SWAPBUTTON) != 0
+            ? NativeMethods.VK_RBUTTON
+            : NativeMethods.VK_LBUTTON;
+        return (NativeMethods.GetAsyncKeyState(primaryVk) & 0x8000) != 0;
     }
 
     public void ForceRevealAndReset()
@@ -274,9 +281,26 @@ internal sealed class TaskbarChildHost : IDisposable
         }
     }
 
+    /// <summary>
+    /// 计算当前停靠方向下允许的最大水平偏移像素（Right 模式下严格扣除系统托盘区宽度，防止拖拽累积死区）
+    /// </summary>
+    internal static int ComputeMaxOffsetPx(TaskbarTracker.MonitorTaskbarInfo tb, TaskbarDockAlignment alignment, int widthPx)
+    {
+        if (alignment == TaskbarDockAlignment.Right)
+        {
+            int trayRelLeft = tb.TrayAreaLeftPx.HasValue
+                ? tb.TrayAreaLeftPx.Value - tb.TaskbarRectPx.Left
+                : tb.TaskbarRectPx.Width - (int)Math.Round(84 * tb.Scale);
+            return Math.Max(0, trayRelLeft - widthPx);
+        }
+
+        return Math.Max(0, tb.TaskbarRectPx.Width - widthPx);
+    }
+
     private void CommitLayeredFrame(TaskbarTracker.MonitorTaskbarInfo tb, int widthPx, int heightPx)
     {
-        int offsetPx = (int)Math.Round(_config.HorizontalOffsetDip * tb.Scale);
+        int maxOffsetPx = ComputeMaxOffsetPx(tb, _config.DockAlignment, widthPx);
+        int offsetPx = Math.Clamp((int)Math.Round(_config.HorizontalOffsetDip * tb.Scale), 0, maxOffsetPx);
         int xRel;
         if (_config.DockAlignment == TaskbarDockAlignment.Right)
         {
@@ -430,7 +454,7 @@ internal sealed class TaskbarChildHost : IDisposable
                         }
                         double deltaDip = dxPx / _currentTaskbar.Scale;
                         double signedDelta = _config.DockAlignment == TaskbarDockAlignment.Right ? -deltaDip : deltaDip;
-                        double maxOffsetDip = Math.Max(0, (_currentTaskbar.TaskbarRectPx.Width - _dibWidth) / _currentTaskbar.Scale);
+                        double maxOffsetDip = ComputeMaxOffsetPx(_currentTaskbar, _config.DockAlignment, _dibWidth) / _currentTaskbar.Scale;
                         _config.HorizontalOffsetDip = Math.Clamp(Math.Round(_dragStartOffsetDip + signedDelta), 0, maxOffsetDip);
                         RepositionOnly();
                     }
@@ -473,6 +497,13 @@ internal sealed class TaskbarChildHost : IDisposable
                     _hasDragged = false;
                     _onClickCancelled();
                 }
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_RBUTTONDOWN:
+            case NativeMethods.WM_MBUTTONDOWN:
+                // 右键/中键按下瞬间立即收起浮层并清除交互宽限时间戳，避免移出松开留下僵尸置顶窗口
+                _lastBarInteractionTickMs = 0;
+                _onClickCancelled();
                 return IntPtr.Zero;
 
             case NativeMethods.WM_RBUTTONUP:

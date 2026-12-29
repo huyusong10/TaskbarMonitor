@@ -624,9 +624,10 @@ internal sealed class SystemProcessSampler
         try
         {
             int status = NtQuerySystemInformation(SystemProcessorPerformanceInformationClass, buffer, bufferSize, out int retLen);
-            if (status == StatusInfoLengthMismatch && retLen > bufferSize)
+            if (status == StatusInfoLengthMismatch && retLen > bufferSize && retLen <= 4 * 1024 * 1024)
             {
                 Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
                 bufferSize = retLen;
                 buffer = Marshal.AllocHGlobal(bufferSize);
                 status = NtQuerySystemInformation(SystemProcessorPerformanceInformationClass, buffer, bufferSize, out retLen);
@@ -634,7 +635,8 @@ internal sealed class SystemProcessSampler
 
             if (status != 0 || retLen < structSize) return null;
 
-            int actualCount = retLen / structSize;
+            int validBytes = Math.Min(retLen, bufferSize);
+            int actualCount = validBytes / structSize;
             var result = new ProcessorPerfSample[actualCount];
             for (int i = 0; i < actualCount; i++)
             {
@@ -648,12 +650,16 @@ internal sealed class SystemProcessSampler
         }
         finally
         {
-            Marshal.FreeHGlobal(buffer);
+            if (buffer != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
     }
 
     private static List<RawProcessRecord> QueryAllProcessesRaw()
     {
+        const int maxBufferBytes = 64 * 1024 * 1024;
         int bufferSize = 512 * 1024;
         IntPtr buffer = IntPtr.Zero;
         try
@@ -664,7 +670,8 @@ internal sealed class SystemProcessSampler
                 int status = NtQuerySystemInformation(SystemProcessInformationClass, buffer, bufferSize, out int retLen);
                 if (status == 0)
                 {
-                    return ParseProcessInformationBuffer(buffer, retLen);
+                    int validBytes = Math.Clamp(retLen, 0, bufferSize);
+                    return ParseProcessInformationBuffer(buffer, validBytes);
                 }
 
                 Marshal.FreeHGlobal(buffer);
@@ -675,7 +682,12 @@ internal sealed class SystemProcessSampler
                     return [];
                 }
 
-                bufferSize = Math.Max(retLen + 65536, bufferSize * 2);
+                long nextSize = Math.Max((long)retLen + 65536L, (long)bufferSize * 2L);
+                if (nextSize <= 0 || nextSize > maxBufferBytes)
+                {
+                    return [];
+                }
+                bufferSize = (int)nextSize;
             }
             return [];
         }
@@ -695,11 +707,13 @@ internal sealed class SystemProcessSampler
     private static List<RawProcessRecord> ParseProcessInformationBuffer(IntPtr buffer, int totalBytes)
     {
         var list = new List<RawProcessRecord>(256);
-        int offset = 0;
+        long bufStart = buffer.ToInt64();
+        long bufEnd = bufStart + totalBytes;
+        long offset = 0;
 
-        while (offset + MinProcessStructSize <= totalBytes)
+        while (offset >= 0 && offset + MinProcessStructSize <= totalBytes)
         {
-            IntPtr entry = IntPtr.Add(buffer, offset);
+            IntPtr entry = new(bufStart + offset);
             int nextOffset = Marshal.ReadInt32(entry, OffNextEntryOffset);
             int threadCount = Marshal.ReadInt32(entry, OffNumberOfThreads);
             long wsPrivate = Marshal.ReadInt64(entry, OffWorkingSetPrivateSize);
@@ -711,9 +725,16 @@ internal sealed class SystemProcessSampler
 
             ushort nameByteLen = unchecked((ushort)Marshal.ReadInt16(entry, OffImageNameLength));
             IntPtr namePtr = Marshal.ReadIntPtr(entry, OffImageNameBuffer);
-            string name = (nameByteLen > 0 && namePtr != IntPtr.Zero)
-                ? Marshal.PtrToStringUni(namePtr, nameByteLen / 2)
-                : (pid == 0 ? "System Idle Process" : "System");
+            string name;
+            long nameAddr = namePtr.ToInt64();
+            if (nameByteLen > 0 && namePtr != IntPtr.Zero && nameAddr >= bufStart && nameAddr + nameByteLen <= bufEnd)
+            {
+                name = Marshal.PtrToStringUni(namePtr, nameByteLen / 2);
+            }
+            else
+            {
+                name = pid == 0 ? "System Idle Process" : "System";
+            }
 
             list.Add(new RawProcessRecord(
                 Pid: pid,
@@ -724,7 +745,7 @@ internal sealed class SystemProcessSampler
                 WorkingSetPrivateBytes: wsPrivate,
                 ThreadCount: threadCount));
 
-            if (nextOffset <= 0) break;
+            if (nextOffset <= 0 || nextOffset > totalBytes - offset) break;
             offset += nextOffset;
         }
 
@@ -733,28 +754,80 @@ internal sealed class SystemProcessSampler
 
     private static void AccumulateTcpConnectionsV4(Dictionary<int, int> pidCounts)
     {
-        int size = 0;
-        uint rc = GetExtendedTcpTable(IntPtr.Zero, ref size, bOrder: false, AfInet, TcpTableOwnerPidConnections, 0);
-        if (rc != ErrorInsufficientBuffer || size <= 4) return;
+        int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
+        AccumulateTcpConnectionsCore(AfInet, rowSize, pidCounts, static (rowPtr, counts) =>
+        {
+            var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPtr);
+            if (row.State == MibTcpStateEstab && row.OwningPid != 0)
+            {
+                int pid = unchecked((int)row.OwningPid);
+                counts[pid] = counts.TryGetValue(pid, out int c) ? c + 1 : 1;
+            }
+        });
+    }
 
-        IntPtr buffer = Marshal.AllocHGlobal(size);
+    private static void AccumulateTcpConnectionsV6(Dictionary<int, int> pidCounts)
+    {
+        // MIB_TCP6ROW_OWNER_PID 固定 56 字节：LocalAddr[16]+ScopeId(4)+Port(4)+RemoteAddr[16]+ScopeId(4)+Port(4)+State(4@48)+OwningPid(4@52)
+        const int tcp6RowSize = 56;
+        const int offState = 48;
+        const int offOwningPid = 52;
+
+        AccumulateTcpConnectionsCore(AfInet6, tcp6RowSize, pidCounts, static (rowPtr, counts) =>
+        {
+            uint state = unchecked((uint)Marshal.ReadInt32(rowPtr, offState));
+            uint owningPid = unchecked((uint)Marshal.ReadInt32(rowPtr, offOwningPid));
+            if (state == MibTcpStateEstab && owningPid != 0)
+            {
+                int pid = unchecked((int)owningPid);
+                counts[pid] = counts.TryGetValue(pid, out int c) ? c + 1 : 1;
+            }
+        });
+    }
+
+    private static void AccumulateTcpConnectionsCore(
+        int addressFamily,
+        int rowSize,
+        Dictionary<int, int> pidCounts,
+        Action<IntPtr, Dictionary<int, int>> processRow)
+    {
+        const int maxTableBytes = 16 * 1024 * 1024;
+        int size = 0;
+        uint rc = GetExtendedTcpTable(IntPtr.Zero, ref size, bOrder: false, addressFamily, TcpTableOwnerPidConnections, 0);
+        if (rc != ErrorInsufficientBuffer || size <= 4 || size > maxTableBytes) return;
+
+        // 活跃网络下载期间 TCP 表持续增长，预留 4KB 余量并支持最多 4 次重试，防止 TOCTOU 返回 122 静默丢弃整张表
+        int allocatedSize = Math.Min(maxTableBytes, size + 4096);
+        IntPtr buffer = IntPtr.Zero;
         try
         {
-            rc = GetExtendedTcpTable(buffer, ref size, bOrder: false, AfInet, TcpTableOwnerPidConnections, 0);
-            if (rc != 0) return;
-
-            int numEntries = Marshal.ReadInt32(buffer);
-            int rowSize = Marshal.SizeOf<MibTcpRowOwnerPid>();
-            IntPtr rowPtr = IntPtr.Add(buffer, 4);
-            for (int i = 0; i < numEntries; i++)
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                var row = Marshal.PtrToStructure<MibTcpRowOwnerPid>(rowPtr);
-                if (row.State == MibTcpStateEstab && row.OwningPid != 0)
+                buffer = Marshal.AllocHGlobal(allocatedSize);
+                int querySize = allocatedSize;
+                rc = GetExtendedTcpTable(buffer, ref querySize, bOrder: false, addressFamily, TcpTableOwnerPidConnections, 0);
+                if (rc == 0)
                 {
-                    int pid = unchecked((int)row.OwningPid);
-                    pidCounts[pid] = pidCounts.TryGetValue(pid, out int c) ? c + 1 : 1;
+                    int numEntries = Marshal.ReadInt32(buffer);
+                    if (numEntries <= 0 || 4L + (long)numEntries * rowSize > allocatedSize) return;
+
+                    IntPtr rowPtr = IntPtr.Add(buffer, 4);
+                    for (int i = 0; i < numEntries; i++)
+                    {
+                        processRow(rowPtr, pidCounts);
+                        rowPtr = IntPtr.Add(rowPtr, rowSize);
+                    }
+                    return;
                 }
-                rowPtr = IntPtr.Add(rowPtr, rowSize);
+
+                Marshal.FreeHGlobal(buffer);
+                buffer = IntPtr.Zero;
+
+                if (rc != ErrorInsufficientBuffer) return;
+
+                long nextAlloc = Math.Max((long)querySize + 4096L, (long)allocatedSize * 2L);
+                if (nextAlloc <= 4 || nextAlloc > maxTableBytes) return;
+                allocatedSize = (int)nextAlloc;
             }
         }
         catch
@@ -763,48 +836,10 @@ internal sealed class SystemProcessSampler
         }
         finally
         {
-            Marshal.FreeHGlobal(buffer);
-        }
-    }
-
-    private static void AccumulateTcpConnectionsV6(Dictionary<int, int> pidCounts)
-    {
-        int size = 0;
-        uint rc = GetExtendedTcpTable(IntPtr.Zero, ref size, bOrder: false, AfInet6, TcpTableOwnerPidConnections, 0);
-        if (rc != ErrorInsufficientBuffer || size <= 4) return;
-
-        IntPtr buffer = Marshal.AllocHGlobal(size);
-        try
-        {
-            rc = GetExtendedTcpTable(buffer, ref size, bOrder: false, AfInet6, TcpTableOwnerPidConnections, 0);
-            if (rc != 0) return;
-
-            // MIB_TCP6ROW_OWNER_PID 固定 56 字节：LocalAddr[16]+ScopeId(4)+Port(4)+RemoteAddr[16]+ScopeId(4)+Port(4)+State(4@48)+OwningPid(4@52)
-            const int tcp6RowSize = 56;
-            const int offState = 48;
-            const int offOwningPid = 52;
-
-            int numEntries = Marshal.ReadInt32(buffer);
-            IntPtr rowPtr = IntPtr.Add(buffer, 4);
-            for (int i = 0; i < numEntries; i++)
+            if (buffer != IntPtr.Zero)
             {
-                uint state = unchecked((uint)Marshal.ReadInt32(rowPtr, offState));
-                uint owningPid = unchecked((uint)Marshal.ReadInt32(rowPtr, offOwningPid));
-                if (state == MibTcpStateEstab && owningPid != 0)
-                {
-                    int pid = unchecked((int)owningPid);
-                    pidCounts[pid] = pidCounts.TryGetValue(pid, out int c) ? c + 1 : 1;
-                }
-                rowPtr = IntPtr.Add(rowPtr, tcp6RowSize);
+                Marshal.FreeHGlobal(buffer);
             }
-        }
-        catch
-        {
-            // 忽略单次 IPv6 网络表枚举异常
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
         }
     }
 }

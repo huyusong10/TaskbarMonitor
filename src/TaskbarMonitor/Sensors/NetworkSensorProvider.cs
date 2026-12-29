@@ -50,19 +50,15 @@ internal sealed class NetworkSensorProvider : IDisposable
     {
         try
         {
-            // 按需展开补采若距上次主采样不足 400ms，复用上次速率并仅按需补充网卡详情，避免短时间窗口把网速归零
+            // 按需展开补采绝不前移主采样的差分基线与时间戳，防止 50ms 后主节拍因 elapsedSec < 0.1 将网速归零并污染走势图
             if (isAdHocRefresh && _hasBaseline && _lastMetrics is not null && !_needsRescan)
             {
-                double sinceLastSec = (Stopwatch.GetTimestamp() - _lastTimestamp) / (double)Stopwatch.Frequency;
-                if (sinceLastSec < 0.4)
+                return _lastMetrics with
                 {
-                    return _lastMetrics with
-                    {
-                        SessionDownloadBytes = _sessionRxBytes,
-                        SessionUploadBytes = _sessionTxBytes,
-                        PrimaryAdapter = includeDetails ? BuildPrimaryAdapterDetail() : null
-                    };
-                }
+                    SessionDownloadBytes = _sessionRxBytes,
+                    SessionUploadBytes = _sessionTxBytes,
+                    PrimaryAdapter = includeDetails ? BuildPrimaryAdapterDetail() : null
+                };
             }
 
             if (_needsRescan || forceRescan)

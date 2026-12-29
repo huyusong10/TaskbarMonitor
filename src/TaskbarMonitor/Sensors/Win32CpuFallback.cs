@@ -10,6 +10,8 @@ namespace TaskbarMonitor.Sensors;
 internal sealed class Win32CpuFallback
 {
     private const int ProcessorInformationLevel = 11;
+    private const ushort AllProcessorGroups = 0xFFFF;
+    private const uint StatusBufferTooSmall = 0xC0000023;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileTime
@@ -34,6 +36,9 @@ internal sealed class Win32CpuFallback
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetSystemTimes(out FileTime idleTime, out FileTime kernelTime, out FileTime userTime);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetActiveProcessorCount(ushort groupNumber);
 
     [DllImport("powrprof.dll")]
     private static extern uint CallNtPowerInformation(
@@ -84,22 +89,35 @@ internal sealed class Win32CpuFallback
     {
         try
         {
-            int count = Math.Max(1, Environment.ProcessorCount);
-            var infos = new ProcessorPowerInformation[count];
-            uint bufSize = (uint)(Marshal.SizeOf<ProcessorPowerInformation>() * count);
-            if (CallNtPowerInformation(ProcessorInformationLevel, IntPtr.Zero, 0, infos, bufSize) != 0)
+            // Environment.ProcessorCount 受进程亲和度与 Job Object 限制，优先取全处理器组真实核数并兼容 STATUS_BUFFER_TOO_SMALL 倍增重试
+            uint activeCount = GetActiveProcessorCount(AllProcessorGroups);
+            int count = Math.Max(1, activeCount > 0 ? (int)Math.Min(activeCount, 1024u) : Environment.ProcessorCount);
+
+            for (int attempt = 0; attempt < 3; attempt++)
             {
-                return null;
+                var infos = new ProcessorPowerInformation[count];
+                uint bufSize = (uint)(Marshal.SizeOf<ProcessorPowerInformation>() * count);
+                uint status = CallNtPowerInformation(ProcessorInformationLevel, IntPtr.Zero, 0, infos, bufSize);
+                if (status == 0)
+                {
+                    uint maxMhz = 0;
+                    foreach (var info in infos)
+                    {
+                        uint mhz = info.CurrentMhz > 0 ? info.CurrentMhz : info.MaxMhz;
+                        if (mhz > maxMhz) maxMhz = mhz;
+                    }
+                    return maxMhz > 0 ? maxMhz : null;
+                }
+
+                if (status != StatusBufferTooSmall || count >= 1024)
+                {
+                    return null;
+                }
+
+                count = Math.Min(1024, count * 2);
             }
 
-            uint maxMhz = 0;
-            foreach (var info in infos)
-            {
-                uint mhz = info.CurrentMhz > 0 ? info.CurrentMhz : info.MaxMhz;
-                if (mhz > maxMhz) maxMhz = mhz;
-            }
-
-            return maxMhz > 0 ? maxMhz : null;
+            return null;
         }
         catch
         {
