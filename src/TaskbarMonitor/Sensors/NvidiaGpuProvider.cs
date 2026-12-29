@@ -27,6 +27,8 @@ public sealed class NvidiaGpuProvider : IDisposable
         public uint? PciBus { get; init; }
         public uint? PciDevice { get; init; }
         public IntPtr Handle { get; init; }
+        public SystemProcessSampler.Luid? CachedD3dLuid { get; set; }
+        public bool D3dLuidResolved { get; set; }
     }
 
     public string StatusNote { get; private set; } = "未初始化";
@@ -188,7 +190,8 @@ public sealed class NvidiaGpuProvider : IDisposable
 
     public List<DeviceMetrics> Sample(
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters,
-        bool includeDetails = false)
+        bool includeDetails = false,
+        string? targetDeviceId = null)
     {
         EnsureInitialized(adapters);
         var results = new List<DeviceMetrics>(_entries.Count);
@@ -245,7 +248,9 @@ public sealed class NvidiaGpuProvider : IDisposable
                 load = util.Gpu;
             }
 
-            GpuDetailInfo? detail = includeDetails ? SampleDetail(entry.Handle) : null;
+            bool needThisGpuDetail = includeDetails &&
+                (string.IsNullOrEmpty(targetDeviceId) || string.Equals(targetDeviceId, entry.Id, StringComparison.OrdinalIgnoreCase));
+            GpuDetailInfo? detail = needThisGpuDetail ? SampleDetail(entry) : null;
 
             results.Add(new DeviceMetrics(
                 entry.Id,
@@ -264,8 +269,9 @@ public sealed class NvidiaGpuProvider : IDisposable
         return results;
     }
 
-    private static GpuDetailInfo SampleDetail(IntPtr handle)
+    private static GpuDetailInfo SampleDetail(GpuEntry entry)
     {
+        IntPtr handle = entry.Handle;
         long? vramUsed = null;
         long? vramTotal = null;
         if (NvmlNative.DeviceGetMemoryInfo(handle, out var mem) == NvmlNative.NVML_SUCCESS)
@@ -304,6 +310,8 @@ public sealed class NvidiaGpuProvider : IDisposable
             dec = decPct;
         }
 
+        var topProcesses = SampleTopGpuProcesses(entry, vramTotal ?? 0);
+
         return new GpuDetailInfo(
             VramUsedBytes: vramUsed,
             VramTotalBytes: vramTotal,
@@ -313,7 +321,108 @@ public sealed class NvidiaGpuProvider : IDisposable
             VideoEncodePercent: enc,
             VideoDecodePercent: dec,
             D3d3dPercent: null,
-            D3dVideoProcessPercent: null);
+            D3dVideoProcessPercent: null,
+            TopProcesses: topProcesses);
+    }
+
+    private static IReadOnlyList<ProcessUsageEntry> SampleTopGpuProcesses(GpuEntry entry, long vramTotalBytes)
+    {
+        var pidMem = new Dictionary<int, long>();
+        var unknownMemPids = new HashSet<int>();
+        CollectNvmlProcesses(entry.Handle, isCompute: false, pidMem, unknownMemPids);
+        CollectNvmlProcesses(entry.Handle, isCompute: true, pidMem, unknownMemPids);
+
+        // Windows WDDM 下 NVML 返回的活动进程列表显存字段通常为 NVML_VALUE_NOT_AVAILABLE，
+        // 仅针对这批 NVML 已知活动 PID 调用同源 D3DKMTQueryStatistics(Local) 补全精确专用显存（耗时 < 1ms）
+        if (unknownMemPids.Count > 0)
+        {
+            if (!entry.D3dLuidResolved)
+            {
+                entry.CachedD3dLuid = SystemProcessSampler.TryFindAdapterLuidByPci(entry.PciBus, entry.PciDevice);
+                entry.D3dLuidResolved = true;
+            }
+
+            if (entry.CachedD3dLuid.HasValue)
+            {
+                var d3dMem = SystemProcessSampler.QueryProcessDedicatedVramBatch(entry.CachedD3dLuid.Value, unknownMemPids);
+                foreach (var (pid, bytes) in d3dMem)
+                {
+                    if (!pidMem.TryGetValue(pid, out long prev) || bytes > prev)
+                    {
+                        pidMem[pid] = bytes;
+                    }
+                }
+            }
+        }
+
+        if (pidMem.Count == 0) return [];
+
+        var pidNames = SystemProcessSampler.BuildPidNameMap();
+        var raw = new List<(int Pid, string Name, double Metric)>(pidMem.Count);
+        foreach (var (pid, memBytes) in pidMem)
+        {
+            if (memBytes <= 0) continue;
+            string name = pidNames.TryGetValue(pid, out var resolved) ? resolved : $"PID {pid}";
+            raw.Add((pid, name, memBytes));
+        }
+
+        if (raw.Count == 0) return [];
+        double totalRef = vramTotalBytes > 0 ? vramTotalBytes : raw.Sum(x => x.Metric);
+        return SystemProcessSampler.AggregateTopProcesses(
+            raw,
+            maxCount: 5,
+            totalReference: totalRef,
+            formatter: val => HardwareFormatter.FormatBytesReadable((long)Math.Round(val)));
+    }
+
+    private static void CollectNvmlProcesses(
+        IntPtr handle,
+        bool isCompute,
+        Dictionary<int, long> pidMem,
+        HashSet<int> unknownMemPids)
+    {
+        try
+        {
+            uint count = 64;
+            var infos = new NvmlNative.NvmlProcessInfoV2[count];
+            int rc = isCompute
+                ? NvmlNative.DeviceGetComputeRunningProcesses(handle, ref count, infos)
+                : NvmlNative.DeviceGetGraphicsRunningProcesses(handle, ref count, infos);
+
+            if (rc == NvmlNative.NVML_ERROR_INSUFFICIENT_SIZE && count > 0)
+            {
+                infos = new NvmlNative.NvmlProcessInfoV2[count];
+                rc = isCompute
+                    ? NvmlNative.DeviceGetComputeRunningProcesses(handle, ref count, infos)
+                    : NvmlNative.DeviceGetGraphicsRunningProcesses(handle, ref count, infos);
+            }
+
+            if (rc != NvmlNative.NVML_SUCCESS || count == 0) return;
+
+            int validCount = (int)Math.Min(count, (uint)infos.Length);
+            for (int i = 0; i < validCount; i++)
+            {
+                int pid = unchecked((int)infos[i].Pid);
+                ulong rawMem = infos[i].UsedGpuMemory;
+                if (pid <= 0) continue;
+
+                if (rawMem == NvmlNative.NVML_VALUE_NOT_AVAILABLE || rawMem == 0)
+                {
+                    unknownMemPids.Add(pid);
+                    continue;
+                }
+
+                long memBytes = rawMem > long.MaxValue ? long.MaxValue : (long)rawMem;
+                if (!pidMem.TryGetValue(pid, out long prev) || memBytes > prev)
+                {
+                    pidMem[pid] = memBytes;
+                }
+            }
+        }
+        catch
+        {
+            // 部分老驱动或受限环境可能不支持 _v2 枚举，优雅降级为空列表
+        }
     }
 
     public void Dispose()

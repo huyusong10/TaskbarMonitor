@@ -24,9 +24,11 @@ internal sealed class SensorPipeClient : IDisposable
     private TaskCompletionSource<string>? _pendingDiagTcs;
     private TaskCompletionSource<(bool Ok, bool Enabled, string Error)>? _pendingStartupTcs;
 
+    private readonly object _detailLock = new();
     private volatile bool _isConnectedToAgent;
     private volatile bool _isElevatedAgent;
-    private volatile bool _isDetailOpen;
+    private DetailSectionKind _detailScope = DetailSectionKind.None;
+    private string? _detailDeviceId;
     private volatile int _refreshIntervalMs = 1000;
     private volatile bool _isStartupEnabled;
     private bool _disposed;
@@ -172,7 +174,14 @@ internal sealed class SensorPipeClient : IDisposable
 
         while (!ct.IsCancellationRequested)
         {
-            var snap = await Task.Run(() => _localFallback.Collect(includeDetails: _isDetailOpen, isAdHocRefresh: false), ct);
+            DetailSectionKind scope;
+            string? deviceId;
+            lock (_detailLock)
+            {
+                scope = _detailScope;
+                deviceId = _detailDeviceId;
+            }
+            var snap = await Task.Run(() => _localFallback.Collect(scope, deviceId, isAdHocRefresh: false), ct);
             SnapshotReceived?.Invoke(snap);
             _ = await _fallbackWakeup.WaitAsync(_refreshIntervalMs, ct);
         }
@@ -191,26 +200,47 @@ internal sealed class SensorPipeClient : IDisposable
         }
     }
 
-    public void SetDetailOpen(bool open)
+    public void SetDetailTarget(DetailSectionKind scope, string? deviceId = null)
     {
-        _isDetailOpen = open;
+        lock (_detailLock)
+        {
+            _detailScope = scope;
+            _detailDeviceId = deviceId;
+        }
+
         if (_isConnectedToAgent)
         {
-            _ = SendCommandAsync(new SensorPipeCommand("detail", DetailOpen: open), CancellationToken.None);
+            _ = SendCommandAsync(new SensorPipeCommand(
+                "detail",
+                DetailOpen: scope != DetailSectionKind.None,
+                DetailScope: scope,
+                DetailDeviceId: deviceId), CancellationToken.None);
+        }
+        else if (scope != DetailSectionKind.Cpu)
+        {
+            _localFallback?.ResetCpuDeltaBaseline();
         }
     }
 
-    public void RequestAdHocDetailRefresh()
+    public void RequestAdHocDetailRefresh(DetailSectionKind scope, string? deviceId = null)
     {
         if (_isConnectedToAgent)
         {
-            _ = SendCommandAsync(new SensorPipeCommand("adhoc"), CancellationToken.None);
+            _ = SendCommandAsync(new SensorPipeCommand(
+                "adhoc",
+                DetailScope: scope,
+                DetailDeviceId: deviceId), CancellationToken.None);
         }
         else if (_localFallback is not null)
         {
-            _ = Task.Run(() =>
+            _ = Task.Run(async () =>
             {
-                var snap = _localFallback.Collect(includeDetails: true, isAdHocRefresh: true);
+                if (scope == DetailSectionKind.Cpu && _localFallback.NeedsCpuDeltaWarmup())
+                {
+                    _localFallback.CaptureCpuDeltaBaseline();
+                    await Task.Delay(150);
+                }
+                var snap = _localFallback.Collect(scope, deviceId, isAdHocRefresh: true);
                 SnapshotReceived?.Invoke(snap);
             });
         }

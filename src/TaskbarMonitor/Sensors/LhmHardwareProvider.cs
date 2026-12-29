@@ -75,7 +75,9 @@ public sealed class LhmHardwareProvider : IDisposable
 
     public (DeviceMetrics? Cpu, List<DeviceMetrics> NonNvidiaGpus) Sample(
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> physicalAdapters,
-        bool includeDetails = false,
+        bool includeCpuDetails = false,
+        bool includeGpuDetails = false,
+        string? targetGpuId = null,
         bool isAdHocRefresh = false)
     {
         var gpus = new List<DeviceMetrics>();
@@ -103,11 +105,11 @@ public sealed class LhmHardwareProvider : IDisposable
             {
                 if (hw.HardwareType == HardwareType.Cpu)
                 {
-                    cpu = SampleCpu(hw, includeDetails, isAdHocRefresh);
+                    cpu = SampleCpu(hw, includeCpuDetails, isAdHocRefresh);
                 }
                 else if (_gpuGroupEnabled && hw.HardwareType is HardwareType.GpuIntel or HardwareType.GpuAmd)
                 {
-                    var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, includeDetails);
+                    var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, includeGpuDetails, targetGpuId);
                     if (gpu is not null)
                     {
                         emittedIds.Add(gpu.Id);
@@ -144,7 +146,7 @@ public sealed class LhmHardwareProvider : IDisposable
         // 兜底：若 LHM 打开失败或未识别到 CPU，仍通过 Win32 原生接口提供 CPU 频率与占用率
         if (cpu is null)
         {
-            cpu = BuildFallbackCpu(includeDetails, isAdHocRefresh);
+            cpu = BuildFallbackCpu(includeCpuDetails, isAdHocRefresh);
         }
 
         return (cpu, gpus);
@@ -284,7 +286,8 @@ public sealed class LhmHardwareProvider : IDisposable
     private static DeviceMetrics? SampleNonNvidiaGpu(
         IHardware gpuHw,
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> physicalAdapters,
-        bool includeDetails)
+        bool includeDetails,
+        string? targetGpuId)
     {
         bool isIntel = gpuHw.HardwareType == HardwareType.GpuIntel;
         var matchedAdapter = MatchPhysicalAdapter(gpuHw, physicalAdapters, isIntel);
@@ -294,6 +297,9 @@ public sealed class LhmHardwareProvider : IDisposable
             : $"lhm:{gpuHw.Identifier}";
         string fullName = matchedAdapter?.FriendlyName ?? gpuHw.Name;
         string shortName = HardwareFormatter.ShortenGpuName(fullName);
+
+        bool needThisGpuDetail = includeDetails &&
+            (string.IsNullOrEmpty(targetGpuId) || string.Equals(targetGpuId, id, StringComparison.OrdinalIgnoreCase));
 
         if (matchedAdapter is { IsSleeping: true })
         {
@@ -344,7 +350,7 @@ public sealed class LhmHardwareProvider : IDisposable
             float val = s.Value.Value;
             if (!maxD3dLoad.HasValue || val > maxD3dLoad.Value) maxD3dLoad = val;
 
-            if (includeDetails)
+            if (needThisGpuDetail)
             {
                 if (s.Name.Equals("D3D 3D", StringComparison.OrdinalIgnoreCase))
                     d3d3d = MathF.Max(d3d3d ?? 0f, val);
@@ -358,7 +364,7 @@ public sealed class LhmHardwareProvider : IDisposable
         load ??= maxD3dLoad;
 
         GpuDetailInfo? detail = null;
-        if (includeDetails)
+        if (needThisGpuDetail)
         {
             float? memClock = FindSensorValue(sensors, SensorType.Clock, "GPU Memory");
             float? sharedUsedMb = FindSensorValue(sensors, SensorType.SmallData, "D3D Shared Memory Used")

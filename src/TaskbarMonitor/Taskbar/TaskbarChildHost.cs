@@ -14,7 +14,8 @@ namespace TaskbarMonitor.Taskbar;
 internal sealed class TaskbarChildHost : IDisposable
 {
     private readonly AppConfig _config;
-    private readonly Action _onLeftClick;
+    private readonly Action<int> _onLeftClick;
+    private readonly Action _onClickCancelled;
     private readonly Action<NativeMethods.POINT> _onRightClick;
     private readonly Action _onTaskbarRecreated;
     private readonly Action _onDragOffsetChanged;
@@ -42,6 +43,7 @@ internal sealed class TaskbarChildHost : IDisposable
 
     private bool _leftButtonDown;
     private bool _hasDragged;
+    private long _lastBarInteractionTickMs;
     private NativeMethods.POINT _dragStartCursor;
     private double _dragStartOffsetDip;
     private bool _disposed;
@@ -51,13 +53,15 @@ internal sealed class TaskbarChildHost : IDisposable
 
     public TaskbarChildHost(
         AppConfig config,
-        Action onLeftClick,
+        Action<int> onLeftClick,
+        Action onClickCancelled,
         Action<NativeMethods.POINT> onRightClick,
         Action onTaskbarRecreated,
         Action onDragOffsetChanged)
     {
         _config = config;
         _onLeftClick = onLeftClick;
+        _onClickCancelled = onClickCancelled;
         _onRightClick = onRightClick;
         _onTaskbarRecreated = onTaskbarRecreated;
         _onDragOffsetChanged = onDragOffsetChanged;
@@ -204,6 +208,28 @@ internal sealed class TaskbarChildHost : IDisposable
             return rect;
         }
         return default;
+    }
+
+    /// <summary>
+    /// 判断用户此刻或刚过去 220ms 内正在与任务栏常驻条进行鼠标点击交互。
+    /// 因 Shell_TrayWnd 位于 explorer.exe 线程，跨线程 WM_ACTIVATE(WA_INACTIVE) 可能晚于 WM_LBUTTONUP 数十毫秒才抵达详情窗，
+    /// 仅靠实时按住状态会在快速点击切区时误关面板，需结合近期交互时间戳兜底。
+    /// </summary>
+    public bool IsPointerClickingOnBar()
+    {
+        if (_leftButtonDown) return true;
+        if ((Environment.TickCount64 - _lastBarInteractionTickMs) < 220) return true;
+
+        var rect = GetScreenBoundsPx();
+        if (rect.Width <= 0 || rect.Height <= 0) return false;
+
+        var pt = NativeMethods.GetCursorScreenPosition();
+        bool inRect = pt.X >= rect.Left && pt.X <= rect.Right && pt.Y >= rect.Top && pt.Y <= rect.Bottom;
+        if (!inRect) return false;
+
+        bool buttonDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0
+                       || (NativeMethods.GetAsyncKeyState(NativeMethods.VK_RBUTTON) & 0x8000) != 0;
+        return buttonDown;
     }
 
     public void ForceRevealAndReset()
@@ -357,6 +383,7 @@ internal sealed class TaskbarChildHost : IDisposable
             case NativeMethods.WM_LBUTTONDOWN:
                 _leftButtonDown = true;
                 _hasDragged = false;
+                _lastBarInteractionTickMs = Environment.TickCount64;
                 _dragStartCursor = NativeMethods.GetCursorScreenPosition();
                 _dragStartOffsetDip = _config.HorizontalOffsetDip;
                 _ = NativeMethods.SetCapture(hwnd);
@@ -384,6 +411,7 @@ internal sealed class TaskbarChildHost : IDisposable
                 if (_leftButtonDown)
                 {
                     _leftButtonDown = false;
+                    _lastBarInteractionTickMs = Environment.TickCount64;
                     _ = NativeMethods.ReleaseCapture();
                     if (_hasDragged)
                     {
@@ -392,18 +420,33 @@ internal sealed class TaskbarChildHost : IDisposable
                     }
                     else
                     {
-                        // 同步栈帧内直接响应左键点击，享有完整的 Win32 前台激活权，彻底消除异步焦点锁问题
-                        _onLeftClick();
+                        // 从 lParam 直接取出客户区物理像素坐标，判断未滑出范围后同步栈帧路由至对应槽位
+                        int clientX = unchecked((short)(lParam.ToInt64() & 0xFFFF));
+                        int clientY = unchecked((short)((lParam.ToInt64() >> 16) & 0xFFFF));
+                        if (clientX >= -8 && clientX <= _dibWidth + 8 && clientY >= -8 && clientY <= _dibHeight + 8)
+                        {
+                            int clampedX = Math.Clamp(clientX, 0, Math.Max(0, _dibWidth - 1));
+                            _onLeftClick(clampedX);
+                        }
+                        else
+                        {
+                            _onClickCancelled();
+                        }
                     }
                 }
                 return IntPtr.Zero;
 
             case NativeMethods.WM_CAPTURECHANGED:
-                _leftButtonDown = false;
-                _hasDragged = false;
+                if (_leftButtonDown)
+                {
+                    _leftButtonDown = false;
+                    _hasDragged = false;
+                    _onClickCancelled();
+                }
                 return IntPtr.Zero;
 
             case NativeMethods.WM_RBUTTONUP:
+                _lastBarInteractionTickMs = Environment.TickCount64;
                 _onRightClick(NativeMethods.GetCursorScreenPosition());
                 return IntPtr.Zero;
         }

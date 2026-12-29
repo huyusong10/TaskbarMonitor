@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using TaskbarMonitor.Infrastructure;
+using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
 using TaskbarMonitor.Taskbar;
 
@@ -83,8 +84,31 @@ internal static class SensorAgentHost
     {
         var ct = cts.Token;
         int intervalMs = 1000;
-        bool detailOpen = false;
+        var detailStateLock = new object();
+        DetailSectionKind detailScope = DetailSectionKind.None;
+        string? detailDeviceId = null;
         using var wakeup = new SemaphoreSlim(0, 1);
+
+        (DetailSectionKind Scope, string? DeviceId) GetDetailTarget()
+        {
+            lock (detailStateLock)
+            {
+                return (detailScope, detailDeviceId);
+            }
+        }
+
+        void SetDetailTarget(DetailSectionKind scope, string? deviceId)
+        {
+            lock (detailStateLock)
+            {
+                detailScope = scope;
+                detailDeviceId = deviceId;
+            }
+            if (scope != DetailSectionKind.Cpu)
+            {
+                monitor.ResetCpuDeltaBaseline();
+            }
+        }
 
         while (!ct.IsCancellationRequested)
         {
@@ -145,11 +169,26 @@ internal static class SensorAgentHost
                                 break;
 
                             case "detail":
-                                Volatile.Write(ref detailOpen, cmd.DetailOpen == true);
+                                var nextScope = cmd.DetailScope
+                                    ?? (cmd.DetailOpen == true ? DetailSectionKind.Cpu : DetailSectionKind.None);
+                                SetDetailTarget(nextScope, cmd.DetailDeviceId);
                                 break;
 
                             case "adhoc":
-                                var adhocSnap = monitor.Collect(includeDetails: true, isAdHocRefresh: true);
+                                var (curScope, curDeviceId) = GetDetailTarget();
+                                var reqScope = cmd.DetailScope ?? curScope;
+                                string? reqDeviceId = cmd.DetailScope.HasValue ? cmd.DetailDeviceId : curDeviceId;
+                                if (reqScope == DetailSectionKind.None) reqScope = DetailSectionKind.Cpu;
+
+                                // 首次展开 CPU 分区若尚无近期差分基线，在主锁外先采一次基线并轻等 150ms，
+                                // 这样弹窗点开约 160ms 内即刻显示精确每核柱状图与 Top 5 进程，无需苦等整 1 秒
+                                if (reqScope == DetailSectionKind.Cpu && monitor.NeedsCpuDeltaWarmup())
+                                {
+                                    monitor.CaptureCpuDeltaBaseline();
+                                    await Task.Delay(150, sessionCt);
+                                }
+
+                                var adhocSnap = monitor.Collect(reqScope, reqDeviceId, isAdHocRefresh: true);
                                 await SendAsync(new SensorPipeMessage("snapshot", Snapshot: adhocSnap), sessionCt);
                                 break;
 
@@ -194,8 +233,8 @@ internal static class SensorAgentHost
             {
                 while (!sessionCt.IsCancellationRequested && server.IsConnected)
                 {
-                    bool needDetails = Volatile.Read(ref detailOpen);
-                    var snap = monitor.Collect(includeDetails: needDetails, isAdHocRefresh: false);
+                    var (scope, deviceId) = GetDetailTarget();
+                    var snap = monitor.Collect(scope, deviceId, isAdHocRefresh: false);
                     await SendAsync(new SensorPipeMessage("snapshot", Snapshot: snap), sessionCt);
 
                     int waitMs = Volatile.Read(ref intervalMs);
@@ -211,6 +250,7 @@ internal static class SensorAgentHost
                 // 管道断开，回到外层等待重连（若父 UI 已死则 watcher 会触发 cts.Cancel）
             }
 
+            SetDetailTarget(DetailSectionKind.None, null);
             sessionCts.Cancel();
             try { await readTask; } catch { }
         }

@@ -1,4 +1,5 @@
 using System.Net.NetworkInformation;
+using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Ipc;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
@@ -135,5 +136,143 @@ public sealed class SensorAndThemeContractTests
         Assert.NotNull(restoredMsg.Snapshot);
         Assert.Equal("5060Ti", restoredMsg.Snapshot.Gpus[0].ShortName);
         Assert.Equal(4_200_000, restoredMsg.Snapshot.History[0].NetDownBytesPerSec);
+    }
+
+    [Fact]
+    public void SensorPipeProtocol_RoundTripsScopedDetailCommandAndGpuHistory()
+    {
+        var cmd = new SensorPipeCommand("adhoc", DetailOpen: true, DetailScope: DetailSectionKind.Gpu, DetailDeviceId: "nv:PCI\\1");
+        var restored = SensorPipeProtocol.DeserializeCommand(SensorPipeProtocol.SerializeCommand(cmd));
+        Assert.NotNull(restored);
+        Assert.Equal(DetailSectionKind.Gpu, restored.DetailScope);
+        Assert.Equal("nv:PCI\\1", restored.DetailDeviceId);
+
+        var snap = new HardwareSnapshot(
+            Cpu: new DeviceMetrics("cpu:0", "CPU", "Core i9-14900K", false, 60f, 95f, 5500f, 18f,
+                CpuDetail: new CpuDetailInfo(64f, 70f, 5500f, 5200f, 4300f, 4100f, 32, false,
+                    PerCoreLoads: [new CoreLoadSample(12f, 4f), new CoreLoadSample(8f, 2f)],
+                    TopProcesses: [new ProcessUsageEntry(1234, "Code", 14.5, "14.5%", 14.5, 4)],
+                    ProcessCount: 280, ThreadCount: 4100, UptimeSeconds: 7200)),
+            Memory: null,
+            Gpus: [],
+            Network: new NetworkMetrics(1024, 512, "以太网", false, 10_000_000, 2_000_000,
+                new NetworkAdapterDetail("以太网", "Intel I226-V", "以太网", 2_500_000_000, "192.168.1.10", "192.168.1.1"),
+                [new ProcessUsageEntry(500, "msedge", 12, "12 连接", 60.0, 3)]),
+            Battery: null,
+            History: [],
+            IsPawnIoInstalled: true,
+            Timestamp: new DateTime(2026, 12, 29, 13, 45, 0),
+            DiagnosticSummary: null,
+            DetailScope: DetailSectionKind.Gpu,
+            DetailDeviceId: "nv:PCI\\1",
+            SelectedGpuHistory: [new GpuHistoryPoint(52f, 90f, 76f)]);
+
+        var restoredMsg = SensorPipeProtocol.DeserializeMessage(SensorPipeProtocol.SerializeMessage(new SensorPipeMessage("snapshot", Snapshot: snap)));
+        Assert.NotNull(restoredMsg?.Snapshot);
+        Assert.Equal(DetailSectionKind.Gpu, restoredMsg.Snapshot.DetailScope);
+        Assert.Equal("nv:PCI\\1", restoredMsg.Snapshot.DetailDeviceId);
+        Assert.Single(restoredMsg.Snapshot.SelectedGpuHistory!);
+        Assert.Equal(76f, restoredMsg.Snapshot.SelectedGpuHistory![0].LoadPercent);
+        Assert.Equal(2, restoredMsg.Snapshot.Cpu!.CpuDetail!.PerCoreLoads!.Count);
+        Assert.Equal("192.168.1.10", restoredMsg.Snapshot.Network!.PrimaryAdapter!.IPv4Address);
+        Assert.Equal(12, restoredMsg.Snapshot.Network.TopTcpProcesses![0].MetricValue);
+    }
+
+    [Fact]
+    public void BarSlotHitRegions_SeamlessMidpointCoverageAndAccurateHitTest()
+    {
+        var visualSlots = new (DetailSectionKind, string, string?, string, int, int)[]
+        {
+            (DetailSectionKind.Cpu, "cpu:0", "cpu:0", "CPU", 8, 126),
+            (DetailSectionKind.Memory, "ram", null, "RAM", 138, 260),
+            (DetailSectionKind.Gpu, "nv:1", "nv:1", "5060Ti", 272, 390),
+            (DetailSectionKind.Network, "net", null, "NET", 402, 470)
+        };
+
+        var regions = TaskbarBarRenderer.BuildSeamlessHitRegions(visualSlots, totalWidthPx: 480);
+
+        Assert.Equal(4, regions.Count);
+        // 首槽覆盖至左缘 0，末槽覆盖至右缘 totalWidthPx - 1，相邻区间无缝衔接零死区
+        Assert.Equal(0, regions[0].HitLeftPx);
+        Assert.Equal(479, regions[^1].HitRightPx);
+        for (int i = 1; i < regions.Count; i++)
+        {
+            Assert.Equal(regions[i - 1].HitRightPx + 1, regions[i].HitLeftPx);
+        }
+
+        // 视觉锚点保持在各自槽位的精确中点
+        Assert.Equal(67, regions[0].AnchorCenterPx);
+        Assert.Equal(199, regions[1].AnchorCenterPx);
+        Assert.Equal(331, regions[2].AnchorCenterPx);
+        Assert.Equal(436, regions[3].AnchorCenterPx);
+
+        // 点击外边距、分隔线与各槽位都能稳定路由
+        Assert.Equal("cpu:0", TaskbarBarRenderer.HitTestRegion(regions, 0)!.SlotKey);
+        Assert.Equal("cpu:0", TaskbarBarRenderer.HitTestRegion(regions, 130)!.SlotKey);
+        Assert.Equal("ram", TaskbarBarRenderer.HitTestRegion(regions, 135)!.SlotKey);
+        Assert.Equal("nv:1", TaskbarBarRenderer.HitTestRegion(regions, 300)!.SlotKey);
+        Assert.Equal("net", TaskbarBarRenderer.HitTestRegion(regions, 479)!.SlotKey);
+    }
+
+    [Fact]
+    public void SystemProcessSampler_AggregatesMultiInstanceAppsAndRanksDescending()
+    {
+        var raw = new (int Pid, string Name, double Metric)[]
+        {
+            (101, "msedge.exe", 500),
+            (102, "MSEdge.EXE", 900),
+            (103, @"C:\Program Files\VSCode\Code.exe", 1200),
+            (104, "dwm.exe", 300),
+            (105, "ignored.exe", 0),
+            (106, "chrome.exe", 200),
+            (107, "explorer.exe", 150),
+            (108, "notepad.exe", 80)
+        };
+
+        var top = SystemProcessSampler.AggregateTopProcesses(raw, maxCount: 5, totalReference: 4000, val => $"{val:0}");
+
+        Assert.Equal(5, top.Count);
+        Assert.Equal("msedge", top[0].Name);
+        Assert.Equal(1400, top[0].MetricValue);
+        Assert.Equal(2, top[0].InstanceCount);
+        Assert.Equal(102, top[0].Pid); // 选单实例占用最高者的 PID 为主 PID
+
+        Assert.Equal("Code", top[1].Name);
+        Assert.Equal(1200, top[1].MetricValue);
+        Assert.Equal(1, top[1].InstanceCount);
+
+        Assert.Equal("dwm", top[2].Name);
+        Assert.Equal("chrome", top[3].Name);
+        Assert.Equal("explorer", top[4].Name);
+    }
+
+    [Theory]
+    [InlineData(45, "不足 1 分钟")]
+    [InlineData(300, "5 分钟")]
+    [InlineData(3720, "1 小时 2 分")]
+    [InlineData(93600, "1 天 2 小时")]
+    public void HardwareFormatter_FormatUptime_MatchesExpected(long seconds, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatUptime(seconds));
+    }
+
+    [Theory]
+    [InlineData(2_500_000_000L, "2.5 Gbps")]
+    [InlineData(1_000_000_000L, "1 Gbps")]
+    [InlineData(866_000_000L, "866 Mbps")]
+    [InlineData(null, "--")]
+    public void HardwareFormatter_FormatLinkSpeed_MatchesExpected(long? bps, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatLinkSpeed(bps));
+    }
+
+    [Theory]
+    [InlineData(0L, "0 KB")]
+    [InlineData(512_000L, "500 KB")]
+    [InlineData(25_600_000L, "24.4 MB")]
+    [InlineData(2_147_483_648L, "2.00 GB")]
+    public void HardwareFormatter_FormatSessionTraffic_MatchesExpected(long bytes, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatSessionTraffic(bytes));
     }
 }

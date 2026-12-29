@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using TaskbarMonitor.Models;
 
 namespace TaskbarMonitor.Sensors;
@@ -28,6 +29,8 @@ internal sealed class NetworkSensorProvider : IDisposable
 
     private long _lastRxBytes;
     private long _lastTxBytes;
+    private long _sessionRxBytes;
+    private long _sessionTxBytes;
     private long _lastTimestamp;
     private bool _hasBaseline;
     private NetworkMetrics? _lastMetrics;
@@ -43,17 +46,22 @@ internal sealed class NetworkSensorProvider : IDisposable
         _needsRescan = true;
     }
 
-    public NetworkMetrics Sample(bool forceRescan = false, bool isAdHocRefresh = false)
+    public NetworkMetrics Sample(bool forceRescan = false, bool isAdHocRefresh = false, bool includeDetails = false)
     {
         try
         {
-            // 按需展开补采若距上次主采样不足 400ms，直接复用上次速率，避免短时间窗口把实时网速归零
+            // 按需展开补采若距上次主采样不足 400ms，复用上次速率并仅按需补充网卡详情，避免短时间窗口把网速归零
             if (isAdHocRefresh && _hasBaseline && _lastMetrics is not null && !_needsRescan)
             {
                 double sinceLastSec = (Stopwatch.GetTimestamp() - _lastTimestamp) / (double)Stopwatch.Frequency;
                 if (sinceLastSec < 0.4)
                 {
-                    return _lastMetrics;
+                    return _lastMetrics with
+                    {
+                        SessionDownloadBytes = _sessionRxBytes,
+                        SessionUploadBytes = _sessionTxBytes,
+                        PrimaryAdapter = includeDetails ? BuildPrimaryAdapterDetail() : null
+                    };
                 }
             }
 
@@ -65,7 +73,10 @@ internal sealed class NetworkSensorProvider : IDisposable
             if (_cachedTargets.Count == 0)
             {
                 _hasBaseline = false;
-                _lastMetrics = new NetworkMetrics(0, 0, "无活动网络连接", IsFallbackVirtual: false);
+                _lastMetrics = new NetworkMetrics(
+                    0, 0, "无活动网络连接", IsFallbackVirtual: false,
+                    SessionDownloadBytes: _sessionRxBytes,
+                    SessionUploadBytes: _sessionTxBytes);
                 return _lastMetrics;
             }
 
@@ -97,12 +108,18 @@ internal sealed class NetworkSensorProvider : IDisposable
 
             if (_hasBaseline && totalRx >= _lastRxBytes && totalTx >= _lastTxBytes)
             {
+                long deltaRx = totalRx - _lastRxBytes;
+                long deltaTx = totalTx - _lastTxBytes;
                 double elapsedSec = (now - _lastTimestamp) / (double)Stopwatch.Frequency;
                 if (elapsedSec >= 0.1)
                 {
-                    rxRate = (totalRx - _lastRxBytes) / elapsedSec;
-                    txRate = (totalTx - _lastTxBytes) / elapsedSec;
+                    rxRate = deltaRx / elapsedSec;
+                    txRate = deltaTx / elapsedSec;
                 }
+
+                // 仅累加正向增量，且基线同步前移确保不重复计入会话累计流量
+                _sessionRxBytes += deltaRx;
+                _sessionTxBytes += deltaTx;
             }
 
             _lastRxBytes = totalRx;
@@ -110,13 +127,73 @@ internal sealed class NetworkSensorProvider : IDisposable
             _lastTimestamp = now;
             _hasBaseline = true;
 
-            _lastMetrics = new NetworkMetrics(rxRate, txRate, _cachedSummary, _cachedIsFallback);
+            _lastMetrics = new NetworkMetrics(
+                rxRate,
+                txRate,
+                _cachedSummary,
+                _cachedIsFallback,
+                SessionDownloadBytes: _sessionRxBytes,
+                SessionUploadBytes: _sessionTxBytes,
+                PrimaryAdapter: includeDetails ? BuildPrimaryAdapterDetail() : null);
             return _lastMetrics;
         }
         catch
         {
             _needsRescan = true;
-            return new NetworkMetrics(0, 0, "网络状态暂不可用", IsFallbackVirtual: false);
+            return new NetworkMetrics(
+                0, 0, "网络状态暂不可用", IsFallbackVirtual: false,
+                SessionDownloadBytes: _sessionRxBytes,
+                SessionUploadBytes: _sessionTxBytes);
+        }
+    }
+
+    private NetworkAdapterDetail? BuildPrimaryAdapterDetail()
+    {
+        if (_cachedTargets.Count == 0) return null;
+        var nic = _cachedTargets[0];
+        try
+        {
+            string typeLabel = nic.NetworkInterfaceType switch
+            {
+                NetworkInterfaceType.Wireless80211 => "Wi-Fi",
+                NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT => "以太网",
+                _ => nic.NetworkInterfaceType.ToString()
+            };
+
+            long? linkSpeed = nic.Speed > 0 ? nic.Speed : null;
+            string? ipv4 = null;
+            string? gateway = null;
+
+            var ipProps = nic.GetIPProperties();
+            foreach (var uni in ipProps.UnicastAddresses)
+            {
+                if (uni.Address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    ipv4 = uni.Address.ToString();
+                    break;
+                }
+            }
+
+            foreach (var gw in ipProps.GatewayAddresses)
+            {
+                if (gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                {
+                    gateway = gw.Address.ToString();
+                    break;
+                }
+            }
+
+            return new NetworkAdapterDetail(
+                Name: nic.Name,
+                Description: nic.Description,
+                InterfaceTypeLabel: typeLabel,
+                LinkSpeedBitsPerSec: linkSpeed,
+                IPv4Address: ipv4,
+                GatewayAddress: gateway);
+        }
+        catch
+        {
+            return new NetworkAdapterDetail(nic.Name, nic.Description, "网络", nic.Speed > 0 ? nic.Speed : null, null, null);
         }
     }
 

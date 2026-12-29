@@ -75,18 +75,22 @@ public partial class App : Application
         _detailPopover = new DetailPopoverWindow(
             _config,
             ShowNativeMenuAt,
-            isOpen => _sensorClient.SetDetailOpen(isOpen));
+            isPointerClickingOnBar: () => _childHost.IsPointerClickingOnBar(),
+            onActiveSlotChanged: HandleActiveSlotChanged,
+            onSwitchAdjacentSlot: SwitchAdjacentDetailSlot);
 
         _childHost = new TaskbarChildHost(
             _config,
-            onLeftClick: ToggleDetailPopover,
+            onLeftClick: HandleBarLeftClick,
+            onClickCancelled: () => _detailPopover.HidePopover(),
             onRightClick: ShowNativeMenuAt,
             onTaskbarRecreated: HandleTaskbarRecreated,
             onDragOffsetChanged: () =>
             {
                 if (_detailPopover.IsOpen && _latestSnapshot is not null)
                 {
-                    _detailPopover.UpdateIfOpen(_latestSnapshot, _childHost);
+                    var active = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
+                    _detailPopover.UpdateIfOpen(_latestSnapshot, _childHost, active);
                 }
             });
 
@@ -131,7 +135,18 @@ public partial class App : Application
             }
 
             AttachAndRenderBar(forceRender: false);
-            _detailPopover.UpdateIfOpen(snapshot, _childHost);
+            if (_detailPopover.IsOpen)
+            {
+                var refreshedSlot = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
+                if (refreshedSlot is null)
+                {
+                    _detailPopover.HidePopover();
+                }
+                else
+                {
+                    _detailPopover.UpdateIfOpen(snapshot, _childHost, refreshedSlot);
+                }
+            }
         }, DispatcherPriority.Normal);
     }
 
@@ -237,11 +252,26 @@ public partial class App : Application
         };
     }
 
-    private void ToggleDetailPopover()
+    private void HandleBarLeftClick(int clientXpx)
     {
-        if (_detailPopover.IsOpen)
+        var hit = _barRenderer.HitTest(clientXpx);
+        if (hit is null)
         {
             _detailPopover.HidePopover();
+            return;
+        }
+
+        // 若当前弹窗已打开且点击同一个槽位，直接关闭；点击另一槽位则原地无闪烁切换
+        if (_detailPopover.IsOpen)
+        {
+            if (string.Equals(_detailPopover.ActiveSlot?.SlotKey, hit.SlotKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _detailPopover.HidePopover();
+                return;
+            }
+
+            _detailPopover.ShowOrSwitchToSlot(hit, _childHost, _latestSnapshot);
+            _sensorClient.RequestAdHocDetailRefresh(hit.Kind, hit.DeviceId);
             return;
         }
 
@@ -250,8 +280,38 @@ public partial class App : Application
             return;
         }
 
-        _detailPopover.ShowAnchoredTo(_childHost, _latestSnapshot);
-        _sensorClient.RequestAdHocDetailRefresh();
+        _detailPopover.ShowOrSwitchToSlot(hit, _childHost, _latestSnapshot);
+        _sensorClient.RequestAdHocDetailRefresh(hit.Kind, hit.DeviceId);
+    }
+
+    private void SwitchAdjacentDetailSlot(int delta)
+    {
+        if (!_detailPopover.IsOpen) return;
+        var next = _barRenderer.GetAdjacentSlot(_detailPopover.ActiveSlot?.SlotKey, delta);
+        if (next is null || string.Equals(next.SlotKey, _detailPopover.ActiveSlot?.SlotKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+
+        _detailPopover.ShowOrSwitchToSlot(next, _childHost, _latestSnapshot);
+        _sensorClient.RequestAdHocDetailRefresh(next.Kind, next.DeviceId);
+    }
+
+    private void HandleActiveSlotChanged(BarSlotHitRegion? activeSlot)
+    {
+        if (activeSlot is null)
+        {
+            _sensorClient.SetDetailTarget(DetailSectionKind.None, null);
+        }
+        else
+        {
+            _sensorClient.SetDetailTarget(activeSlot.Kind, activeSlot.DeviceId);
+        }
+
+        if (_barRenderer.SetActiveSlot(activeSlot?.SlotKey))
+        {
+            AttachAndRenderBar(forceRender: false);
+        }
     }
 
     private void ShowNativeMenuAt(NativeMethods.POINT screenPoint)

@@ -11,6 +11,8 @@ internal sealed record SensorPipeCommand(
     string Cmd,
     int? IntervalMs = null,
     bool? DetailOpen = null,
+    DetailSectionKind? DetailScope = null,
+    string? DetailDeviceId = null,
     bool? StartupEnable = null);
 
 internal sealed record SensorPipeMessage(

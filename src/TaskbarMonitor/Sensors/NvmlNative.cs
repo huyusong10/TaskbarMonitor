@@ -10,10 +10,23 @@ internal static class NvmlNative
     private const string NvmlDll = "nvml.dll";
 
     public const int NVML_SUCCESS = 0;
+    public const int NVML_ERROR_INSUFFICIENT_SIZE = 7;
     public const int NVML_TEMPERATURE_GPU = 0;
     public const int NVML_CLOCK_GRAPHICS = 0;
     public const int NVML_CLOCK_SM = 1;
     public const int NVML_CLOCK_MEM = 2;
+
+    // NVML 在 WDDM 下对个别系统/受保护进程无法读取显存时会返回该哨兵值
+    public const ulong NVML_VALUE_NOT_AVAILABLE = ulong.MaxValue;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NvmlProcessInfoV2
+    {
+        public uint Pid;
+        public ulong UsedGpuMemory;
+        public uint GpuInstanceId;
+        public uint ComputeInstanceId;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct NvmlUtilization
@@ -88,4 +101,10 @@ internal static class NvmlNative
 
     [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetDecoderUtilization")]
     public static extern int DeviceGetDecoderUtilization(IntPtr device, out uint utilization, out uint samplingPeriodUs);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetGraphicsRunningProcesses_v2")]
+    public static extern int DeviceGetGraphicsRunningProcesses(IntPtr device, ref uint infoCount, [Out] NvmlProcessInfoV2[]? infos);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetComputeRunningProcesses_v2")]
+    public static extern int DeviceGetComputeRunningProcesses(IntPtr device, ref uint infoCount, [Out] NvmlProcessInfoV2[]? infos);
 }

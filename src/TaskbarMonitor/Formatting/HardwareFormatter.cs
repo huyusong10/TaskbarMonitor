@@ -240,6 +240,69 @@ public static partial class HardwareFormatter
         return hours > 0 ? $"{hours} 小时 {remMins} 分" : $"{remMins} 分钟";
     }
 
+    public static string FormatUptime(long uptimeSeconds)
+    {
+        if (uptimeSeconds < 60) return "不足 1 分钟";
+        long totalMinutes = uptimeSeconds / 60;
+        long days = totalMinutes / (60 * 24);
+        long hours = (totalMinutes / 60) % 24;
+        long mins = totalMinutes % 60;
+        if (days > 0) return $"{days} 天 {hours} 小时";
+        if (hours > 0) return $"{hours} 小时 {mins} 分";
+        return $"{mins} 分钟";
+    }
+
+    public static string FormatLinkSpeed(long? bitsPerSec)
+    {
+        if (!bitsPerSec.HasValue || bitsPerSec.Value <= 0) return "--";
+        double bps = bitsPerSec.Value;
+        if (bps >= 1_000_000_000.0)
+        {
+            double gbps = bps / 1_000_000_000.0;
+            return Math.Abs(gbps - Math.Round(gbps)) < 0.05
+                ? string.Create(CultureInfo.InvariantCulture, $"{Math.Round(gbps):0} Gbps")
+                : string.Create(CultureInfo.InvariantCulture, $"{gbps:0.0} Gbps");
+        }
+        if (bps >= 1_000_000.0)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(bps / 1_000_000.0):0} Mbps");
+        }
+        return string.Create(CultureInfo.InvariantCulture, $"{Math.Round(bps / 1_000.0):0} Kbps");
+    }
+
+    public static string FormatSessionTraffic(long bytes)
+    {
+        if (bytes <= 0) return "0 KB";
+        if (bytes >= BytesPerGb)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / BytesPerGb:0.00} GB");
+        }
+        if (bytes >= BytesPerMb)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / BytesPerMb:0.0} MB");
+        }
+        return string.Create(CultureInfo.InvariantCulture, $"{Math.Max(1, Math.Round(bytes / BytesPerKb)):0} KB");
+    }
+
+    /// <summary>
+    /// 统一裁剪进程名后缀与路径，供 Top 5 进程聚合展示
+    /// </summary>
+    public static string NormalizeProcessDisplayName(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName)) return "System";
+        string trimmed = rawName.Trim();
+        int slash = trimmed.LastIndexOfAny(['\\', '/']);
+        if (slash >= 0 && slash < trimmed.Length - 1)
+        {
+            trimmed = trimmed[(slash + 1)..];
+        }
+        if (trimmed.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && trimmed.Length > 4)
+        {
+            trimmed = trimmed[..^4];
+        }
+        return trimmed;
+    }
+
     [GeneratedRegex(@"(?:RTX|GTX)\s*(\d{3,4})\s*(Ti\s*SUPER|Ti|SUPER)?", RegexOptions.IgnoreCase)]
     private static partial Regex NvidiaRegex();
 

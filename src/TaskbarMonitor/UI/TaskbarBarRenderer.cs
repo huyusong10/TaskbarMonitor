@@ -47,6 +47,22 @@ internal sealed class TaskbarBarRenderer
     private MemorySlotView? _memoryView;
     private NetworkSlotView? _networkView;
     private readonly List<Rectangle> _separators = [];
+    private readonly List<SlotVisualEntry> _slotEntries = [];
+    private List<BarSlotHitRegion> _hitRegions = [];
+    private string? _activeSlotKey;
+
+    private sealed class SlotVisualEntry
+    {
+        public required DetailSectionKind Kind { get; init; }
+        public required string SlotKey { get; init; }
+        public string? DeviceId { get; init; }
+        public required string Label { get; init; }
+        public required DeviceAccentKind AccentKind { get; init; }
+        public required FrameworkElement Container { get; init; }
+        public required Border ActiveIndicator { get; init; }
+    }
+
+    public IReadOnlyList<BarSlotHitRegion> HitRegions => _hitRegions;
 
     private bool _hasBuiltLayout;
     private TaskbarBarStyle _lastLayoutStyle;
@@ -131,7 +147,7 @@ internal sealed class TaskbarBarRenderer
         {
             Margin = new Thickness(7, 2, 7, 2),
             Orientation = Orientation.Horizontal,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Stretch
         };
 
         var rootGrid = new Grid();
@@ -149,6 +165,103 @@ internal sealed class TaskbarBarRenderer
         };
         TextOptions.SetTextFormattingMode(_dockBorder, TextFormattingMode.Display);
         TextOptions.SetTextRenderingMode(_dockBorder, TextRenderingMode.Grayscale);
+    }
+
+    /// <summary>
+    /// 设置当前展开详情所对应的激活槽位（仅在弹窗开启时点亮底部 2px 主题指示条，不做悬停动效）
+    /// </summary>
+    public bool SetActiveSlot(string? slotKey)
+    {
+        if (string.Equals(_activeSlotKey, slotKey, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        _activeSlotKey = slotKey;
+        RefreshActiveIndicators();
+        _isDirty = true;
+        return true;
+    }
+
+    public BarSlotHitRegion? HitTest(int clientXpx) => HitTestRegion(_hitRegions, clientXpx);
+
+    public BarSlotHitRegion? FindSlotByKey(string? slotKey)
+    {
+        if (string.IsNullOrWhiteSpace(slotKey)) return null;
+        foreach (var r in _hitRegions)
+        {
+            if (string.Equals(r.SlotKey, slotKey, StringComparison.OrdinalIgnoreCase))
+            {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    public BarSlotHitRegion? GetAdjacentSlot(string? currentSlotKey, int delta)
+    {
+        if (_hitRegions.Count == 0) return null;
+        int idx = -1;
+        for (int i = 0; i < _hitRegions.Count; i++)
+        {
+            if (string.Equals(_hitRegions[i].SlotKey, currentSlotKey, StringComparison.OrdinalIgnoreCase))
+            {
+                idx = i;
+                break;
+            }
+        }
+
+        if (idx < 0) return _hitRegions[0];
+        int next = ((idx + delta) % _hitRegions.Count + _hitRegions.Count) % _hitRegions.Count;
+        return _hitRegions[next];
+    }
+
+    internal static BarSlotHitRegion? HitTestRegion(IReadOnlyList<BarSlotHitRegion> regions, int clientXpx)
+    {
+        if (regions.Count == 0) return null;
+        foreach (var region in regions)
+        {
+            if (clientXpx >= region.HitLeftPx && clientXpx <= region.HitRightPx)
+            {
+                return region;
+            }
+        }
+        return clientXpx < regions[0].HitLeftPx ? regions[0] : regions[^1];
+    }
+
+    /// <summary>
+    /// 按相邻槽位中点无缝扩展点击命中区间，彻底消除分隔线与外边距点击死区，同时保留精确的视觉居中锚点
+    /// </summary>
+    internal static List<BarSlotHitRegion> BuildSeamlessHitRegions(
+        IReadOnlyList<(DetailSectionKind Kind, string SlotKey, string? DeviceId, string Label, int VisualLeftPx, int VisualRightPx)> visualSlots,
+        int totalWidthPx)
+    {
+        var result = new List<BarSlotHitRegion>(visualSlots.Count);
+        if (visualSlots.Count == 0 || totalWidthPx <= 0) return result;
+
+        for (int i = 0; i < visualSlots.Count; i++)
+        {
+            var cur = visualSlots[i];
+            int hitLeft = i == 0
+                ? 0
+                : (visualSlots[i - 1].VisualRightPx + cur.VisualLeftPx) / 2;
+            int hitRight = i == visualSlots.Count - 1
+                ? totalWidthPx - 1
+                : ((cur.VisualRightPx + visualSlots[i + 1].VisualLeftPx) / 2) - 1;
+            if (hitRight < hitLeft) hitRight = hitLeft;
+
+            int anchorCenter = (cur.VisualLeftPx + cur.VisualRightPx) / 2;
+            result.Add(new BarSlotHitRegion(
+                cur.Kind,
+                cur.SlotKey,
+                cur.DeviceId,
+                cur.Label,
+                hitLeft,
+                hitRight,
+                anchorCenter));
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -203,6 +316,7 @@ internal sealed class TaskbarBarRenderer
 
         widthPx = Math.Max(32, (int)Math.Round(widthDip * scale));
         heightPx = Math.Max(24, (int)Math.Round(BarHeightDip * scale));
+        RebuildHitRegions(scale, widthPx);
 
         if (_rtb is null || _rtbWidthPx != widthPx || _rtbHeightPx != heightPx || Math.Abs(_rtb.DpiX - dpi) > 0.1)
         {
@@ -243,6 +357,87 @@ internal sealed class TaskbarBarRenderer
         {
             sep.Fill = _palette.SeparatorBrush;
         }
+
+        RefreshActiveIndicators();
+    }
+
+    private void RebuildHitRegions(double scale, int totalWidthPx)
+    {
+        var visualSlots = new List<(DetailSectionKind, string, string?, string, int, int)>(_slotEntries.Count);
+        foreach (var entry in _slotEntries)
+        {
+            var topLeftDip = entry.Container.TransformToAncestor(_dockBorder).Transform(new Point(0, 0));
+            double widthDip = entry.Container.ActualWidth > 0 ? entry.Container.ActualWidth : entry.Container.DesiredSize.Width;
+            int leftPx = Math.Clamp((int)Math.Round(topLeftDip.X * scale), 0, Math.Max(0, totalWidthPx - 1));
+            int rightPx = Math.Clamp((int)Math.Round((topLeftDip.X + widthDip) * scale), leftPx, Math.Max(0, totalWidthPx - 1));
+            visualSlots.Add((entry.Kind, entry.SlotKey, entry.DeviceId, entry.Label, leftPx, rightPx));
+        }
+        _hitRegions = BuildSeamlessHitRegions(visualSlots, totalWidthPx);
+    }
+
+    private void RefreshActiveIndicators()
+    {
+        foreach (var entry in _slotEntries)
+        {
+            bool isActive = !string.IsNullOrEmpty(_activeSlotKey)
+                && string.Equals(entry.SlotKey, _activeSlotKey, StringComparison.OrdinalIgnoreCase);
+            entry.ActiveIndicator.Background = ResolveSlotIndicatorBrush(entry.AccentKind);
+            entry.ActiveIndicator.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        }
+    }
+
+    private Brush ResolveSlotIndicatorBrush(DeviceAccentKind accentKind) =>
+        accentKind switch
+        {
+            DeviceAccentKind.Cpu => _palette.CpuAccent.BarFill,
+            DeviceAccentKind.Memory => _palette.MemoryAccent.BarFill,
+            DeviceAccentKind.IntelGpu => _palette.IntelGpuAccent.BarFill,
+            DeviceAccentKind.DiscreteGpu => _palette.DiscreteGpuAccent.BarFill,
+            DeviceAccentKind.Network => _palette.NetDownAccent,
+            _ => _palette.CpuAccent.BarFill
+        };
+
+    private Grid WrapSlotWithIndicator(
+        FrameworkElement content,
+        DetailSectionKind kind,
+        string slotKey,
+        string? deviceId,
+        string label,
+        DeviceAccentKind accentKind)
+    {
+        content.VerticalAlignment = VerticalAlignment.Center;
+        var indicator = new Border
+        {
+            Height = 2,
+            CornerRadius = new CornerRadius(1),
+            Margin = new Thickness(3, 0, 3, -1),
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Background = ResolveSlotIndicatorBrush(accentKind),
+            Visibility = (!string.IsNullOrEmpty(_activeSlotKey) &&
+                          string.Equals(slotKey, _activeSlotKey, StringComparison.OrdinalIgnoreCase))
+                ? Visibility.Visible
+                : Visibility.Collapsed
+        };
+
+        var wrapper = new Grid
+        {
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+        wrapper.Children.Add(content);
+        wrapper.Children.Add(indicator);
+
+        _slotEntries.Add(new SlotVisualEntry
+        {
+            Kind = kind,
+            SlotKey = slotKey,
+            DeviceId = deviceId,
+            Label = label,
+            AccentKind = accentKind,
+            Container = wrapper,
+            ActiveIndicator = indicator
+        });
+
+        return wrapper;
     }
 
     private void RenderPlaceholder()
@@ -343,6 +538,7 @@ internal sealed class TaskbarBarRenderer
         _memoryView = null;
         _networkView = null;
         _separators.Clear();
+        _slotEntries.Clear();
         _devicesPanel.Children.Clear();
 
         _devicesPanel.Margin = style == TaskbarBarStyle.Compact
@@ -376,7 +572,8 @@ internal sealed class TaskbarBarRenderer
             AddSeparatorIfNeeded();
             var (panel, view) = BuildComputeSlot(style);
             _computeViews[cpu.Id] = view;
-            _devicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(WrapSlotWithIndicator(
+                panel, DetailSectionKind.Cpu, cpu.Id, cpu.Id, cpu.ShortName, DeviceAccentKind.Cpu));
         }
 
         if (showRam)
@@ -384,7 +581,8 @@ internal sealed class TaskbarBarRenderer
             AddSeparatorIfNeeded();
             var (panel, view) = BuildMemorySlot(style);
             _memoryView = view;
-            _devicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(WrapSlotWithIndicator(
+                panel, DetailSectionKind.Memory, "ram", null, "RAM", DeviceAccentKind.Memory));
         }
 
         foreach (var gpu in computeDevices.Where(d => d.IsGpu))
@@ -392,7 +590,9 @@ internal sealed class TaskbarBarRenderer
             AddSeparatorIfNeeded();
             var (panel, view) = BuildComputeSlot(style);
             _computeViews[gpu.Id] = view;
-            _devicesPanel.Children.Add(panel);
+            var accentKind = HardwareFormatter.GetAccentKind(gpu);
+            _devicesPanel.Children.Add(WrapSlotWithIndicator(
+                panel, DetailSectionKind.Gpu, gpu.Id, gpu.Id, gpu.ShortName, accentKind));
         }
 
         if (showNet)
@@ -400,7 +600,8 @@ internal sealed class TaskbarBarRenderer
             AddSeparatorIfNeeded();
             var (panel, view) = BuildNetworkSlot(style);
             _networkView = view;
-            _devicesPanel.Children.Add(panel);
+            _devicesPanel.Children.Add(WrapSlotWithIndicator(
+                panel, DetailSectionKind.Network, "net", null, "NET", DeviceAccentKind.Network));
         }
     }
 
