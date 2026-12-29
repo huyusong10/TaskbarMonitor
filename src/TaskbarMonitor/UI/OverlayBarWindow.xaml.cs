@@ -4,16 +4,11 @@ using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Taskbar;
-using Brush = System.Windows.Media.Brush;
-using Color = System.Windows.Media.Color;
-using FontFamily = System.Windows.Media.FontFamily;
-using Orientation = System.Windows.Controls.Orientation;
-using Point = System.Windows.Point;
-using Rectangle = System.Windows.Shapes.Rectangle;
 
 namespace TaskbarMonitor.UI;
 
@@ -39,7 +34,7 @@ public partial class OverlayBarWindow : Window
     private const double CompactNetworkWidthDip = 62.0;
 
     private readonly AppConfig _config;
-    private readonly Action<System.Drawing.Point> _showContextMenu;
+    private readonly Action<NativeMethods.POINT> _showContextMenu;
     private readonly Action _onTaskbarRecreated;
     private readonly Action _onToggleDetailPopover;
     private readonly Func<IntPtr> _getPopoverHwnd;
@@ -54,9 +49,10 @@ public partial class OverlayBarWindow : Window
     private int _lastAppliedYPx = int.MinValue;
     private bool _zOrderGuardPaused;
     private int _zOrderBurstRemaining;
+    private int _snapshotGeometrySyncCounter;
     private bool _isDraggingUnlocked;
     private bool _hasDraggedUnlocked;
-    private System.Drawing.Point _dragStartCursorPx;
+    private NativeMethods.POINT _dragStartCursorPx;
     private double _dragStartOffsetDip;
 
     private readonly DispatcherTimer _zOrderBurstTimer;
@@ -67,390 +63,22 @@ public partial class OverlayBarWindow : Window
     private MemorySlotView? _memoryView;
     private NetworkSlotView? _networkView;
     private readonly List<Rectangle> _separators = [];
-    private string _lastLayoutSignature = string.Empty;
+
+    // 零分配布局签名缓存：避免每秒采样通过 LINQ + string.Join 构造临时签名串
+    private bool _hasBuiltLayout;
+    private TaskbarBarStyle _lastLayoutStyle;
+    private bool _lastLayoutShowRam;
+    private bool _lastLayoutShowNet;
+    private readonly List<(string Id, string ShortName)> _lastLayoutDevices = [];
 
     private static readonly FontFamily UiFont = new("Segoe UI Variable Small, Segoe UI, Microsoft YaHei UI");
-    private ThemePalette _palette = ThemePalette.SolidBadgeLight;
-
-    private readonly record struct AccentPair(
-        Brush TagBg,
-        Brush TagFg,
-        Brush BarFill,
-        Brush BarSubtleFill,
-        Brush PrimaryValueText);
-
-    private readonly record struct ThemePalette(
-        Brush DockBackground,
-        Brush DockBorderBrush,
-        Brush? TopAccentBrush,
-        Brush PrimaryText,
-        Brush SecondaryText,
-        Brush UnitText,
-        Brush MutedText,
-        Brush SeparatorBrush,
-        Brush TrackBackground,
-        Brush WarnText,
-        Brush DangerText,
-        Brush NetDownAccent,
-        Brush NetUpAccent,
-        bool ColoredNetNumbers,
-        AccentPair CpuAccent,
-        AccentPair MemoryAccent,
-        AccentPair IntelGpuAccent,
-        AccentPair DiscreteGpuAccent,
-        AccentPair SleepAccent)
-    {
-        // 主题 2（默认）：实心彩标高对比（浅色洁净白底 + 实心高饱和标签配纯白字，高锐度且不与任务栏融色）
-        public static readonly ThemePalette SolidBadgeLight = new(
-            DockBackground: CreateVerticalGradient(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF4, 0xF7, 0xFC),
-            DockBorderBrush: CreateBrush(0x2E, 0x0F, 0x17, 0x2A),
-            TopAccentBrush: null,
-            PrimaryText: CreateBrush(0xFF, 0x00, 0x00, 0x00),
-            SecondaryText: CreateBrush(0xFF, 0x1E, 0x29, 0x3B),
-            UnitText: CreateBrush(0xFF, 0x47, 0x55, 0x69),
-            MutedText: CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-            SeparatorBrush: CreateBrush(0x1F, 0x0F, 0x17, 0x2A),
-            TrackBackground: CreateBrush(0x1F, 0x0F, 0x17, 0x2A),
-            WarnText: CreateBrush(0xFF, 0xD9, 0x53, 0x00),
-            DangerText: CreateBrush(0xFF, 0xDC, 0x26, 0x26),
-            NetDownAccent: CreateBrush(0xFF, 0x15, 0x80, 0x3D),
-            NetUpAccent: CreateBrush(0xFF, 0xC2, 0x41, 0x0C),
-            ColoredNetNumbers: false,
-            CpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0x52, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0xFF, 0x00, 0x00, 0x00)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
-                CreateBrush(0x52, 0x6D, 0x28, 0xD9),
-                CreateBrush(0xFF, 0x00, 0x00, 0x00)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x03, 0x69, 0xA1),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0x52, 0x02, 0x84, 0xC7),
-                CreateBrush(0xFF, 0x00, 0x00, 0x00)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x15, 0x80, 0x3D),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0x52, 0x16, 0xA3, 0x4A),
-                CreateBrush(0xFF, 0x00, 0x00, 0x00)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0xFF, 0xCB, 0xD5, 0xE1),
-                CreateBrush(0xFF, 0x47, 0x55, 0x69),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B)));
-
-        public static readonly ThemePalette SolidBadgeDark = new(
-            DockBackground: CreateVerticalGradient(0xFF, 0x25, 0x2C, 0x38, 0xFF, 0x1C, 0x22, 0x2C),
-            DockBorderBrush: CreateBrush(0x2E, 0xFF, 0xFF, 0xFF),
-            TopAccentBrush: null,
-            PrimaryText: CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-            SecondaryText: CreateBrush(0xFF, 0xE2, 0xE8, 0xF0),
-            UnitText: CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-            MutedText: CreateBrush(0xFF, 0x7C, 0x8B, 0xA1),
-            SeparatorBrush: CreateBrush(0x21, 0xFF, 0xFF, 0xFF),
-            TrackBackground: CreateBrush(0x26, 0xFF, 0xFF, 0xFF),
-            WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
-            DangerText: CreateBrush(0xFF, 0xFF, 0x6B, 0x6B),
-            NetDownAccent: CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
-            NetUpAccent: CreateBrush(0xFF, 0xFB, 0x92, 0x3C),
-            ColoredNetNumbers: false,
-            CpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x25, 0x63, 0xEB),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
-                CreateBrush(0x55, 0x60, 0xA5, 0xFA),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0xFF, 0x7C, 0x3A, 0xED),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0xA7, 0x8B, 0xFA),
-                CreateBrush(0x59, 0xA7, 0x8B, 0xFA),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
-                CreateBrush(0x55, 0x38, 0xBD, 0xF8),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
-                CreateBrush(0x55, 0x4A, 0xDE, 0x80),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0xFF, 0x33, 0x41, 0x55),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x7C, 0x8B, 0xA1)));
-
-        // 主题 1：深色墨曜反差舱（浅深任务栏均采用深邃石墨黑蓝底 + 实心彩标 + 纯白大字）
-        public static readonly ThemePalette ObsidianOnLight = CreateObsidian(CreateBrush(0x73, 0x0F, 0x17, 0x2A));
-        public static readonly ThemePalette ObsidianOnDark = CreateObsidian(CreateBrush(0x3D, 0x94, 0xA3, 0xB8));
-
-        // 主题 3：数据全彩语义流（核心数字本体携带高饱和硬件语义色，网速上下行同步着色）
-        public static readonly ThemePalette SemanticLight = new(
-            DockBackground: CreateVerticalGradient(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF6, 0xF8, 0xFC),
-            DockBorderBrush: CreateBrush(0x29, 0x0F, 0x17, 0x2A),
-            TopAccentBrush: null,
-            PrimaryText: CreateBrush(0xFF, 0x0F, 0x17, 0x2A),
-            SecondaryText: CreateBrush(0xFF, 0x33, 0x41, 0x55),
-            UnitText: CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-            MutedText: CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-            SeparatorBrush: CreateBrush(0x1F, 0x0F, 0x17, 0x2A),
-            TrackBackground: CreateBrush(0x1C, 0x0F, 0x17, 0x2A),
-            WarnText: CreateBrush(0xFF, 0xD9, 0x53, 0x00),
-            DangerText: CreateBrush(0xFF, 0xDC, 0x26, 0x26),
-            NetDownAccent: CreateBrush(0xFF, 0x0F, 0x76, 0x6E),
-            NetUpAccent: CreateBrush(0xFF, 0xC2, 0x41, 0x0C),
-            ColoredNetNumbers: true,
-            CpuAccent: new AccentPair(
-                CreateBrush(0x1F, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0xFF, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0x4D, 0x1D, 0x4E, 0xD8),
-                CreateBrush(0xFF, 0x1E, 0x40, 0xAF)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0x1F, 0x6D, 0x28, 0xD9),
-                CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
-                CreateBrush(0xFF, 0x6D, 0x28, 0xD9),
-                CreateBrush(0x4D, 0x6D, 0x28, 0xD9),
-                CreateBrush(0xFF, 0x5B, 0x21, 0xB6)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0x1F, 0x03, 0x69, 0xA1),
-                CreateBrush(0xFF, 0x03, 0x69, 0xA1),
-                CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0x4D, 0x02, 0x84, 0xC7),
-                CreateBrush(0xFF, 0x07, 0x59, 0x85)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x1F, 0x15, 0x80, 0x3D),
-                CreateBrush(0xFF, 0x15, 0x80, 0x3D),
-                CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0x4D, 0x16, 0xA3, 0x4A),
-                CreateBrush(0xFF, 0x16, 0x65, 0x34)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0x14, 0x0F, 0x17, 0x2A),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B)));
-
-        public static readonly ThemePalette SemanticDark = new(
-            DockBackground: CreateVerticalGradient(0xFF, 0x1E, 0x24, 0x2E, 0xFF, 0x17, 0x1C, 0x24),
-            DockBorderBrush: CreateBrush(0x29, 0xFF, 0xFF, 0xFF),
-            TopAccentBrush: null,
-            PrimaryText: CreateBrush(0xFF, 0xF8, 0xFA, 0xFC),
-            SecondaryText: CreateBrush(0xFF, 0xCB, 0xD5, 0xE1),
-            UnitText: CreateBrush(0xFF, 0x8F, 0xA3, 0xBD),
-            MutedText: CreateBrush(0xFF, 0x78, 0x8B, 0xA3),
-            SeparatorBrush: CreateBrush(0x21, 0xFF, 0xFF, 0xFF),
-            TrackBackground: CreateBrush(0x24, 0xFF, 0xFF, 0xFF),
-            WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
-            DangerText: CreateBrush(0xFF, 0xFF, 0x5C, 0x6C),
-            NetDownAccent: CreateBrush(0xFF, 0x34, 0xD3, 0x99),
-            NetUpAccent: CreateBrush(0xFF, 0xFB, 0x92, 0x3C),
-            ColoredNetNumbers: true,
-            CpuAccent: new AccentPair(
-                CreateBrush(0x38, 0x3B, 0x82, 0xF6),
-                CreateBrush(0xFF, 0x93, 0xC5, 0xFD),
-                CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
-                CreateBrush(0x55, 0x60, 0xA5, 0xFA),
-                CreateBrush(0xFF, 0x60, 0xA5, 0xFA)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0x38, 0x8B, 0x5C, 0xF6),
-                CreateBrush(0xFF, 0xDD, 0xD6, 0xFE),
-                CreateBrush(0xFF, 0xC0, 0x84, 0xFC),
-                CreateBrush(0x57, 0xC0, 0x84, 0xFC),
-                CreateBrush(0xFF, 0xC4, 0xB5, 0xFD)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0x38, 0x0E, 0xA5, 0xE9),
-                CreateBrush(0xFF, 0x7D, 0xD3, 0xFC),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
-                CreateBrush(0x55, 0x38, 0xBD, 0xF8),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x38, 0x22, 0xC5, 0x5E),
-                CreateBrush(0xFF, 0x86, 0xEF, 0xAC),
-                CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
-                CreateBrush(0x55, 0x4A, 0xDE, 0x80),
-                CreateBrush(0xFF, 0x4A, 0xDE, 0x80)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0x1A, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x78, 0x8B, 0xA3)));
-
-        // 主题 4：冷青赛博 HUD（深炭蓝底 + 顶部青绿渐变光条 + 统一冷青高对比数字）
-        public static readonly ThemePalette CyberCyan = new(
-            DockBackground: CreateVerticalGradient(0xFF, 0x0E, 0x17, 0x22, 0xFF, 0x09, 0x10, 0x18),
-            DockBorderBrush: CreateBrush(0x6B, 0x2D, 0xD4, 0xBF),
-            TopAccentBrush: CreateHorizontalTripleGradient(
-                Color.FromRgb(0x06, 0xB6, 0xD4),
-                Color.FromRgb(0x2D, 0xD4, 0xBF),
-                Color.FromRgb(0x34, 0xD3, 0x99)),
-            PrimaryText: CreateBrush(0xFF, 0xE6, 0xFF, 0xFA),
-            SecondaryText: CreateBrush(0xFF, 0x99, 0xF6, 0xE4),
-            UnitText: CreateBrush(0xFF, 0x5E, 0xEA, 0xD4),
-            MutedText: CreateBrush(0xFF, 0x64, 0x74, 0x8B),
-            SeparatorBrush: CreateBrush(0x33, 0x2D, 0xD4, 0xBF),
-            TrackBackground: CreateBrush(0x29, 0x2D, 0xD4, 0xBF),
-            WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
-            DangerText: CreateBrush(0xFF, 0xFF, 0x5C, 0x6C),
-            NetDownAccent: CreateBrush(0xFF, 0x2D, 0xD4, 0xBF),
-            NetUpAccent: CreateBrush(0xFF, 0xFB, 0x92, 0x3C),
-            ColoredNetNumbers: false,
-            CpuAccent: new AccentPair(
-                CreateBrush(0x38, 0x06, 0xB6, 0xD4),
-                CreateBrush(0xFF, 0x67, 0xE8, 0xF9),
-                CreateBrush(0xFF, 0x22, 0xD3, 0xEE),
-                CreateBrush(0x55, 0x22, 0xD3, 0xEE),
-                CreateBrush(0xFF, 0xF0, 0xFD, 0xFA)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0x38, 0x2D, 0xD4, 0xBF),
-                CreateBrush(0xFF, 0x5E, 0xEA, 0xD4),
-                CreateBrush(0xFF, 0x2D, 0xD4, 0xBF),
-                CreateBrush(0x59, 0x2D, 0xD4, 0xBF),
-                CreateBrush(0xFF, 0xF0, 0xFD, 0xFA)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0x33, 0x38, 0xBD, 0xF8),
-                CreateBrush(0xFF, 0x7D, 0xD3, 0xFC),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
-                CreateBrush(0x55, 0x38, 0xBD, 0xF8),
-                CreateBrush(0xFF, 0xF0, 0xFD, 0xFA)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0x38, 0x34, 0xD3, 0x99),
-                CreateBrush(0xFF, 0x6E, 0xE7, 0xB7),
-                CreateBrush(0xFF, 0x34, 0xD3, 0x99),
-                CreateBrush(0x55, 0x34, 0xD3, 0x99),
-                CreateBrush(0xFF, 0xF0, 0xFD, 0xFA)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0x24, 0x94, 0xA3, 0xB8),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0xFF, 0x47, 0x55, 0x69),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x64, 0x74, 0x8B)));
-
-        public static ThemePalette Resolve(TaskbarColorTheme theme, bool isSystemLight) =>
-            theme switch
-            {
-                TaskbarColorTheme.Obsidian => isSystemLight ? ObsidianOnLight : ObsidianOnDark,
-                TaskbarColorTheme.SemanticColor => isSystemLight ? SemanticLight : SemanticDark,
-                TaskbarColorTheme.CyberCyan => CyberCyan,
-                _ => isSystemLight ? SolidBadgeLight : SolidBadgeDark
-            };
-
-        private static ThemePalette CreateObsidian(Brush borderBrush) => new(
-            DockBackground: CreateVerticalGradient(0xFF, 0x1B, 0x22, 0x2D, 0xFF, 0x12, 0x17, 0x20),
-            DockBorderBrush: borderBrush,
-            TopAccentBrush: null,
-            PrimaryText: CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-            SecondaryText: CreateBrush(0xFF, 0xCB, 0xD5, 0xE1),
-            UnitText: CreateBrush(0xFF, 0x8F, 0xA3, 0xBD),
-            MutedText: CreateBrush(0xFF, 0x78, 0x8B, 0xA3),
-            SeparatorBrush: CreateBrush(0x24, 0xFF, 0xFF, 0xFF),
-            TrackBackground: CreateBrush(0x24, 0xFF, 0xFF, 0xFF),
-            WarnText: CreateBrush(0xFF, 0xFB, 0xBF, 0x24),
-            DangerText: CreateBrush(0xFF, 0xFF, 0x5C, 0x6C),
-            NetDownAccent: CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
-            NetUpAccent: CreateBrush(0xFF, 0xFB, 0x92, 0x3C),
-            ColoredNetNumbers: false,
-            CpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x25, 0x63, 0xEB),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x60, 0xA5, 0xFA),
-                CreateBrush(0x55, 0x60, 0xA5, 0xFA),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            MemoryAccent: new AccentPair(
-                CreateBrush(0xFF, 0x7C, 0x3A, 0xED),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0xC0, 0x84, 0xFC),
-                CreateBrush(0x59, 0xC0, 0x84, 0xFC),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            IntelGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x02, 0x84, 0xC7),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x38, 0xBD, 0xF8),
-                CreateBrush(0x55, 0x38, 0xBD, 0xF8),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            DiscreteGpuAccent: new AccentPair(
-                CreateBrush(0xFF, 0x16, 0xA3, 0x4A),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x4A, 0xDE, 0x80),
-                CreateBrush(0x55, 0x4A, 0xDE, 0x80),
-                CreateBrush(0xFF, 0xFF, 0xFF, 0xFF)),
-            SleepAccent: new AccentPair(
-                CreateBrush(0x1F, 0xFF, 0xFF, 0xFF),
-                CreateBrush(0xFF, 0x94, 0xA3, 0xB8),
-                CreateBrush(0xFF, 0x47, 0x55, 0x69),
-                CreateBrush(0x00, 0x00, 0x00, 0x00),
-                CreateBrush(0xFF, 0x78, 0x8B, 0xA3)));
-
-        public AccentPair GetAccent(DeviceAccentKind kind, bool isSleeping)
-        {
-            if (isSleeping) return SleepAccent;
-            return kind switch
-            {
-                DeviceAccentKind.Cpu => CpuAccent,
-                DeviceAccentKind.Memory => MemoryAccent,
-                DeviceAccentKind.IntelGpu => IntelGpuAccent,
-                _ => DiscreteGpuAccent
-            };
-        }
-
-        private static SolidColorBrush CreateBrush(byte a, byte r, byte g, byte b)
-        {
-            var brush = new SolidColorBrush(Color.FromArgb(a, r, g, b));
-            brush.Freeze();
-            return brush;
-        }
-
-        private static LinearGradientBrush CreateVerticalGradient(
-            byte a1, byte r1, byte g1, byte b1,
-            byte a2, byte r2, byte g2, byte b2)
-        {
-            var brush = new LinearGradientBrush(
-                Color.FromArgb(a1, r1, g1, b1),
-                Color.FromArgb(a2, r2, g2, b2),
-                new Point(0, 0),
-                new Point(0, 1));
-            brush.Freeze();
-            return brush;
-        }
-
-        private static LinearGradientBrush CreateHorizontalTripleGradient(Color c1, Color c2, Color c3)
-        {
-            var brush = new LinearGradientBrush
-            {
-                StartPoint = new Point(0, 0.5),
-                EndPoint = new Point(1, 0.5),
-                GradientStops =
-                [
-                    new GradientStop(c1, 0.0),
-                    new GradientStop(c2, 0.5),
-                    new GradientStop(c3, 1.0)
-                ]
-            };
-            brush.Freeze();
-            return brush;
-        }
-    }
+    private BarThemePalette _palette = BarThemePalette.SolidBadgeLight;
 
     /// <summary>
     /// 三套样式共用同一套槽位视图绑定：不同样式仅在构造时决定布局与可选组件，刷新逻辑保持单一真相源
     /// </summary>
     private sealed class ComputeSlotView
     {
-        public required TaskbarBarStyle Style { get; init; }
         public Border? BadgeBorder { get; init; }
         public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
@@ -471,7 +99,6 @@ public partial class OverlayBarWindow : Window
 
     private sealed class MemorySlotView
     {
-        public required TaskbarBarStyle Style { get; init; }
         public Border? BadgeBorder { get; init; }
         public Border? AccentBar { get; init; }
         public required TextBlock BadgeText { get; init; }
@@ -501,9 +128,9 @@ public partial class OverlayBarWindow : Window
     public IntPtr WindowHandle => _hwnd;
     internal TaskbarTracker.MonitorTaskbarInfo? CurrentTaskbar => _currentTaskbar;
 
-    public OverlayBarWindow(
+    internal OverlayBarWindow(
         AppConfig config,
-        Action<System.Drawing.Point> showContextMenu,
+        Action<NativeMethods.POINT> showContextMenu,
         Action onTaskbarRecreated,
         Action onToggleDetailPopover,
         Func<IntPtr> getPopoverHwnd)
@@ -652,7 +279,57 @@ public partial class OverlayBarWindow : Window
     {
         _latestSnapshot = snapshot;
         RenderSnapshot(snapshot);
-        RefreshThemeAndPosition();
+
+        // 热路径优化：每秒采样不再重复读注册表和跨进程调 SHAppBarMessage；
+        // 仅在尚未定位、靠右/自动隐藏低频（每 10 拍）校齐托盘宽时全量刷新，其余每拍只做纯内存级全屏可见性检查
+        if (_currentTaskbar is null)
+        {
+            RefreshThemeAndPosition();
+            return;
+        }
+
+        bool periodicTrayCheck = (++_snapshotGeometrySyncCounter % 10 == 0) &&
+                                 (_config.DockAlignment == TaskbarDockAlignment.Right || _currentTaskbar.IsAutoHideCollapsed);
+        if (periodicTrayCheck)
+        {
+            RefreshThemeAndPosition();
+        }
+        else
+        {
+            SyncFullscreenVisibilityFast();
+        }
+    }
+
+    private void SyncFullscreenVisibilityFast()
+    {
+        if (_currentTaskbar is null) return;
+
+        bool shouldHide = _currentTaskbar.IsAutoHideCollapsed ||
+                          (_config.HideOnFullscreen && TaskbarTracker.IsFullscreenAppActiveOnMonitor(_currentTaskbar, _hwnd, _getPopoverHwnd()));
+
+        if (shouldHide)
+        {
+            if (Visibility == Visibility.Visible)
+            {
+                Visibility = Visibility.Collapsed;
+                _lastAppliedXPx = int.MinValue;
+                _lastAppliedYPx = int.MinValue;
+            }
+            return;
+        }
+
+        if (Visibility != Visibility.Visible)
+        {
+            Visibility = Visibility.Visible;
+            _lastAppliedXPx = int.MinValue;
+            _lastAppliedYPx = int.MinValue;
+            ApplyTaskbarGeometry(_currentTaskbar);
+        }
+
+        if (!_zOrderGuardPaused && _hwnd != IntPtr.Zero)
+        {
+            TaskbarTracker.EnsureAboveTaskbar(_hwnd, _currentTaskbar.TaskbarHandle);
+        }
     }
 
     public void RefreshThemeAndPosition()
@@ -662,7 +339,7 @@ public partial class OverlayBarWindow : Window
         {
             _lastLightTheme = light;
             _lastColorTheme = _config.ColorTheme;
-            _palette = ThemePalette.Resolve(_config.ColorTheme, light);
+            _palette = BarThemePalette.Resolve(_config.ColorTheme, light);
             ApplyThemeChrome();
         }
         else if (DockBorder.Background is null)
@@ -770,7 +447,7 @@ public partial class OverlayBarWindow : Window
 
     private void RenderPlaceholder()
     {
-        if (!string.IsNullOrEmpty(_lastLayoutSignature)) return;
+        if (_hasBuiltLayout) return;
         var placeholder = new DeviceMetrics("cpu:0", "CPU", "正在初始化传感器", false, null, null, null, null);
         EnsureLayout([placeholder], showRam: false, showNet: false);
         UpdateComputeSlot(_computeViews[placeholder.Id], placeholder);
@@ -821,13 +498,46 @@ public partial class OverlayBarWindow : Window
         }
     }
 
+    private bool MatchesCurrentLayout(TaskbarBarStyle style, List<DeviceMetrics> computeDevices, bool showRam, bool showNet)
+    {
+        if (!_hasBuiltLayout ||
+            _lastLayoutStyle != style ||
+            _lastLayoutShowRam != showRam ||
+            _lastLayoutShowNet != showNet ||
+            _lastLayoutDevices.Count != computeDevices.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < computeDevices.Count; i++)
+        {
+            var prev = _lastLayoutDevices[i];
+            var cur = computeDevices[i];
+            if (!string.Equals(prev.Id, cur.Id, StringComparison.Ordinal) ||
+                !string.Equals(prev.ShortName, cur.ShortName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private void EnsureLayout(List<DeviceMetrics> computeDevices, bool showRam, bool showNet)
     {
         var style = _config.BarStyle;
-        string sig = $"S:{style}|{string.Join('|', computeDevices.Select(d => $"{d.Id}:{d.ShortName}"))}#R:{showRam}#N:{showNet}";
-        if (sig == _lastLayoutSignature) return;
+        if (MatchesCurrentLayout(style, computeDevices, showRam, showNet)) return;
 
-        _lastLayoutSignature = sig;
+        _hasBuiltLayout = true;
+        _lastLayoutStyle = style;
+        _lastLayoutShowRam = showRam;
+        _lastLayoutShowNet = showNet;
+        _lastLayoutDevices.Clear();
+        foreach (var d in computeDevices)
+        {
+            _lastLayoutDevices.Add((d.Id, d.ShortName));
+        }
+
         _computeViews.Clear();
         _memoryView = null;
         _networkView = null;
@@ -920,7 +630,7 @@ public partial class OverlayBarWindow : Window
             FontFamily = UiFont,
             FontSize = 10,
             FontWeight = FontWeights.Bold,
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
@@ -958,7 +668,7 @@ public partial class OverlayBarWindow : Window
             Height = 4,
             Width = 0,
             CornerRadius = new CornerRadius(2),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left
+            HorizontalAlignment = HorizontalAlignment.Left
         };
         var loadTrack = new Border
         {
@@ -966,7 +676,7 @@ public partial class OverlayBarWindow : Window
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             ClipToBounds = true,
             Child = loadFill
@@ -985,7 +695,6 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new ComputeSlotView
         {
-            Style = TaskbarBarStyle.Standard,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             TempValueRun = tempVal,
@@ -1019,7 +728,7 @@ public partial class OverlayBarWindow : Window
             Width = 3,
             Height = 26,
             CornerRadius = new CornerRadius(1.5),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(accentBar, 0);
@@ -1045,7 +754,7 @@ public partial class OverlayBarWindow : Window
             MaxWidth = 48,
             CornerRadius = new CornerRadius(3),
             Padding = new Thickness(2.5, 0, 2.5, 0),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
@@ -1078,7 +787,6 @@ public partial class OverlayBarWindow : Window
 
         return (root, new ComputeSlotView
         {
-            Style = TaskbarBarStyle.HighContrast,
             BadgeBorder = badgeBorder,
             AccentBar = accentBar,
             BadgeText = badgeText,
@@ -1122,7 +830,7 @@ public partial class OverlayBarWindow : Window
             MaxWidth = 44,
             CornerRadius = new CornerRadius(2.5),
             Padding = new Thickness(2, 0, 2, 0),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
@@ -1153,7 +861,6 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new ComputeSlotView
         {
-            Style = TaskbarBarStyle.Compact,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             TempValueRun = tempVal,
@@ -1196,7 +903,7 @@ public partial class OverlayBarWindow : Window
             FontFamily = UiFont,
             FontSize = 10,
             FontWeight = FontWeights.Bold,
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
         var badgeBorder = new Border
@@ -1231,14 +938,14 @@ public partial class OverlayBarWindow : Window
             Height = 4,
             Width = 0,
             CornerRadius = new CornerRadius(2),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left
+            HorizontalAlignment = HorizontalAlignment.Left
         };
         var physFill = new Border
         {
             Height = 4,
             Width = 0,
             CornerRadius = new CornerRadius(2),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left
+            HorizontalAlignment = HorizontalAlignment.Left
         };
         var barHost = new Grid();
         barHost.Children.Add(commitFill);
@@ -1250,7 +957,7 @@ public partial class OverlayBarWindow : Window
             Height = 4,
             CornerRadius = new CornerRadius(2),
             Background = _palette.TrackBackground,
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+            HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
             ClipToBounds = true,
             Child = barHost
@@ -1265,7 +972,6 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new MemorySlotView
         {
-            Style = TaskbarBarStyle.Standard,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             UsedValueRun = usedVal,
@@ -1296,7 +1002,7 @@ public partial class OverlayBarWindow : Window
             Width = 3,
             Height = 26,
             CornerRadius = new CornerRadius(1.5),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center
         };
         Grid.SetColumn(accentBar, 0);
@@ -1321,7 +1027,7 @@ public partial class OverlayBarWindow : Window
             Height = 15,
             CornerRadius = new CornerRadius(3),
             Padding = new Thickness(4, 0, 4, 0),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
@@ -1354,7 +1060,6 @@ public partial class OverlayBarWindow : Window
 
         return (root, new MemorySlotView
         {
-            Style = TaskbarBarStyle.HighContrast,
             BadgeBorder = badgeBorder,
             AccentBar = accentBar,
             BadgeText = badgeText,
@@ -1394,7 +1099,7 @@ public partial class OverlayBarWindow : Window
             Height = 14,
             CornerRadius = new CornerRadius(2.5),
             Padding = new Thickness(2.5, 0, 2.5, 0),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Center,
             Child = badgeText
         };
@@ -1424,7 +1129,6 @@ public partial class OverlayBarWindow : Window
 
         return (slot, new MemorySlotView
         {
-            Style = TaskbarBarStyle.Compact,
             BadgeBorder = badgeBorder,
             BadgeText = badgeText,
             UsedValueRun = usedVal,
@@ -1558,42 +1262,104 @@ public partial class OverlayBarWindow : Window
         return (block, prefixRun, valueRun, unitRun);
     }
 
+    // 脏值对比写入助手：画刷均为静态冻结单例，O(1) 引用比较命中时跳过 WPF 依赖属性失效与字形重排
+    private static void SetRun(Run run, string text, Brush foreground)
+    {
+        if (!string.Equals(run.Text, text, StringComparison.Ordinal))
+        {
+            run.Text = text;
+        }
+        if (!ReferenceEquals(run.Foreground, foreground))
+        {
+            run.Foreground = foreground;
+        }
+    }
+
+    private static void SetRunForeground(Run run, Brush foreground)
+    {
+        if (!ReferenceEquals(run.Foreground, foreground))
+        {
+            run.Foreground = foreground;
+        }
+    }
+
+    private static void SetTextBlock(TextBlock block, string text, Brush foreground)
+    {
+        if (!string.Equals(block.Text, text, StringComparison.Ordinal))
+        {
+            block.Text = text;
+        }
+        if (!ReferenceEquals(block.Foreground, foreground))
+        {
+            block.Foreground = foreground;
+        }
+    }
+
+    private static void SetTextBlockForeground(TextBlock block, Brush foreground)
+    {
+        if (!ReferenceEquals(block.Foreground, foreground))
+        {
+            block.Foreground = foreground;
+        }
+    }
+
+    private static void SetBorderBackground(Border? border, Brush background)
+    {
+        if (border is not null && !ReferenceEquals(border.Background, background))
+        {
+            border.Background = background;
+        }
+    }
+
+    private static void SetBar(Border border, double width, Brush background)
+    {
+        if (Math.Abs(border.Width - width) > 0.1)
+        {
+            border.Width = width;
+        }
+        if (!ReferenceEquals(border.Background, background))
+        {
+            border.Background = background;
+        }
+    }
+
     private void UpdateComputeSlot(ComputeSlotView view, DeviceMetrics m)
     {
         var accent = _palette.GetAccent(HardwareFormatter.GetAccentKind(m), m.IsSleeping);
-        if (view.BadgeBorder is not null) view.BadgeBorder.Background = accent.TagBg;
-        view.BadgeText.Text = m.ShortName;
-        view.BadgeText.Foreground = accent.TagFg;
-        if (view.LoadTrack is not null) view.LoadTrack.Background = _palette.TrackBackground;
+        SetBorderBackground(view.BadgeBorder, accent.TagBg);
+        SetTextBlock(view.BadgeText, m.ShortName, accent.TagFg);
+        SetBorderBackground(view.LoadTrack, _palette.TrackBackground);
 
         if (m.IsSleeping)
         {
-            if (view.AccentBar is not null) view.AccentBar.Background = accent.BarFill;
-            view.TempValueRun.Text = "休眠";
-            view.TempValueRun.FontSize = view.SleepTempFontSize;
-            view.TempValueRun.FontWeight = FontWeights.Medium;
-            view.TempValueRun.Foreground = _palette.MutedText;
-            view.TempUnitRun.Text = string.Empty;
+            SetBorderBackground(view.AccentBar, accent.BarFill);
+            if (Math.Abs(view.TempValueRun.FontSize - view.SleepTempFontSize) > 0.1)
+            {
+                view.TempValueRun.FontSize = view.SleepTempFontSize;
+            }
+            if (view.TempValueRun.FontWeight != FontWeights.Medium)
+            {
+                view.TempValueRun.FontWeight = FontWeights.Medium;
+            }
+            SetRun(view.TempValueRun, "休眠", _palette.MutedText);
+            SetRun(view.TempUnitRun, string.Empty, _palette.UnitText);
 
-            view.PowerValueRun.Text = "0";
-            view.PowerValueRun.Foreground = _palette.MutedText;
-            view.PowerUnitRun.Text = "W";
-            view.PowerUnitRun.Foreground = _palette.UnitText;
+            SetRun(view.PowerValueRun, "0", _palette.MutedText);
+            SetRun(view.PowerUnitRun, "W", _palette.UnitText);
 
             if (view.ClockValueRun is not null && view.ClockUnitRun is not null)
             {
-                view.ClockValueRun.Text = "--";
-                view.ClockValueRun.Foreground = _palette.MutedText;
-                view.ClockUnitRun.Text = "G";
-                view.ClockUnitRun.Foreground = _palette.UnitText;
+                SetRun(view.ClockValueRun, "--", _palette.MutedText);
+                SetRun(view.ClockUnitRun, "G", _palette.UnitText);
             }
 
-            if (view.LoadFill is not null) view.LoadFill.Width = 0;
+            if (view.LoadFill is not null)
+            {
+                SetBar(view.LoadFill, 0, accent.BarFill);
+            }
 
-            view.LoadValueRun.Text = "0";
-            view.LoadValueRun.Foreground = _palette.MutedText;
-            view.LoadUnitRun.Text = "%";
-            view.LoadUnitRun.Foreground = _palette.UnitText;
+            SetRun(view.LoadValueRun, "0", _palette.MutedText);
+            SetRun(view.LoadUnitRun, "%", _palette.UnitText);
             return;
         }
 
@@ -1605,14 +1371,17 @@ public partial class OverlayBarWindow : Window
             _ => accent.BarFill
         };
 
-        if (view.AccentBar is not null) view.AccentBar.Background = statusAccent;
+        SetBorderBackground(view.AccentBar, statusAccent);
 
-        view.TempValueRun.FontSize = view.ActiveTempFontSize;
-        view.TempValueRun.FontWeight = FontWeights.Bold;
-        view.TempValueRun.Text = HardwareFormatter.FormatTemperatureValue(m.TemperatureC);
-        view.TempUnitRun.Text = view.TempUnitSymbol;
-        view.TempUnitRun.Foreground = _palette.UnitText;
-        view.TempValueRun.Foreground = m.TemperatureC.HasValue
+        if (Math.Abs(view.TempValueRun.FontSize - view.ActiveTempFontSize) > 0.1)
+        {
+            view.TempValueRun.FontSize = view.ActiveTempFontSize;
+        }
+        if (view.TempValueRun.FontWeight != FontWeights.Bold)
+        {
+            view.TempValueRun.FontWeight = FontWeights.Bold;
+        }
+        Brush tempBrush = m.TemperatureC.HasValue
             ? alert switch
             {
                 TemperatureAlertLevel.Danger => _palette.DangerText,
@@ -1620,41 +1389,37 @@ public partial class OverlayBarWindow : Window
                 _ => accent.PrimaryValueText
             }
             : _palette.MutedText;
+        SetRun(view.TempValueRun, HardwareFormatter.FormatTemperatureValue(m.TemperatureC), tempBrush);
+        SetRun(view.TempUnitRun, view.TempUnitSymbol, _palette.UnitText);
 
-        view.PowerValueRun.Text = HardwareFormatter.FormatPowerValue(m.PowerW);
-        view.PowerValueRun.Foreground = m.PowerW.HasValue ? _palette.PrimaryText : _palette.MutedText;
-        view.PowerUnitRun.Text = "W";
-        view.PowerUnitRun.Foreground = _palette.UnitText;
+        SetRun(view.PowerValueRun, HardwareFormatter.FormatPowerValue(m.PowerW), m.PowerW.HasValue ? _palette.PrimaryText : _palette.MutedText);
+        SetRun(view.PowerUnitRun, "W", _palette.UnitText);
 
         if (view.ClockValueRun is not null && view.ClockUnitRun is not null)
         {
-            view.ClockValueRun.Text = HardwareFormatter.FormatClockValue(m.ClockMHz);
-            view.ClockValueRun.Foreground = m.ClockMHz is > 10f ? _palette.SecondaryText : _palette.MutedText;
-            view.ClockUnitRun.Text = "G";
-            view.ClockUnitRun.Foreground = _palette.UnitText;
+            SetRun(view.ClockValueRun, HardwareFormatter.FormatClockValue(m.ClockMHz), m.ClockMHz is > 10f ? _palette.SecondaryText : _palette.MutedText);
+            SetRun(view.ClockUnitRun, "G", _palette.UnitText);
         }
 
         if (view.LoadFill is not null)
         {
             float clampedLoad = m.LoadPercent.HasValue ? Math.Clamp(m.LoadPercent.Value, 0f, 100f) : 0f;
-            view.LoadFill.Width = clampedLoad > 0.5f
+            double fillW = clampedLoad > 0.5f
                 ? Math.Max(3.0, Math.Round(StdComputeBarDip * (clampedLoad / 100.0)))
                 : 0;
-            view.LoadFill.Background = statusAccent;
+            SetBar(view.LoadFill, fillW, statusAccent);
         }
 
-        view.LoadValueRun.Text = HardwareFormatter.FormatLoadValue(m.LoadPercent);
-        view.LoadValueRun.Foreground = m.LoadPercent.HasValue ? _palette.PrimaryText : _palette.MutedText;
-        view.LoadUnitRun.Text = "%";
-        view.LoadUnitRun.Foreground = _palette.UnitText;
+        SetRun(view.LoadValueRun, HardwareFormatter.FormatLoadValue(m.LoadPercent), m.LoadPercent.HasValue ? _palette.PrimaryText : _palette.MutedText);
+        SetRun(view.LoadUnitRun, "%", _palette.UnitText);
     }
 
     private void UpdateMemorySlot(MemorySlotView view, MemoryMetrics mem)
     {
         var accent = _palette.MemoryAccent;
-        if (view.BadgeBorder is not null) view.BadgeBorder.Background = accent.TagBg;
-        view.BadgeText.Foreground = accent.TagFg;
-        if (view.TrackBorder is not null) view.TrackBorder.Background = _palette.TrackBackground;
+        SetBorderBackground(view.BadgeBorder, accent.TagBg);
+        SetTextBlockForeground(view.BadgeText, accent.TagFg);
+        SetBorderBackground(view.TrackBorder, _palette.TrackBackground);
 
         float physPct = Math.Clamp(mem.PhysicalUsedPercent, 0f, 100f);
         float commitPct = Math.Clamp(mem.CommitPercent, 0f, 100f);
@@ -1662,30 +1427,26 @@ public partial class OverlayBarWindow : Window
         bool warnPressure = physPct >= 80f || commitPct >= 85f;
 
         Brush activeFill = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.BarFill;
-        if (view.AccentBar is not null) view.AccentBar.Background = activeFill;
+        SetBorderBackground(view.AccentBar, activeFill);
 
-        view.UsedValueRun.Text = HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes);
-        view.UsedValueRun.Foreground = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.PrimaryValueText;
-        view.UsedUnitRun.Text = "G";
-        view.UsedUnitRun.Foreground = _palette.UnitText;
+        Brush usedBrush = highPressure ? _palette.DangerText : warnPressure ? _palette.WarnText : accent.PrimaryValueText;
+        SetRun(view.UsedValueRun, HardwareFormatter.FormatGigabytesCompactValue(mem.PhysicalUsedBytes), usedBrush);
+        SetRun(view.UsedUnitRun, "G", _palette.UnitText);
 
-        view.PctValueRun.Text = HardwareFormatter.FormatLoadValue(physPct);
-        view.PctValueRun.Foreground = _palette.PrimaryText;
-        view.PctUnitRun.Text = "%";
-        view.PctUnitRun.Foreground = _palette.UnitText;
+        SetRun(view.PctValueRun, HardwareFormatter.FormatLoadValue(physPct), _palette.PrimaryText);
+        SetRun(view.PctUnitRun, "%", _palette.UnitText);
 
-        view.CommitPrefixRun.Foreground = _palette.UnitText;
-        view.CommitValueRun.Text = HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes);
-        view.CommitValueRun.Foreground = commitPct >= 85f ? _palette.WarnText : _palette.SecondaryText;
-        view.CommitUnitRun.Foreground = _palette.UnitText;
+        SetRunForeground(view.CommitPrefixRun, _palette.UnitText);
+        SetRun(view.CommitValueRun, HardwareFormatter.FormatGigabytesCompactValue(mem.CommitTotalBytes), commitPct >= 85f ? _palette.WarnText : _palette.SecondaryText);
+        SetRunForeground(view.CommitUnitRun, _palette.UnitText);
 
         if (view.CommitFill is not null && view.PhysicalFill is not null)
         {
-            view.CommitFill.Width = commitPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (commitPct / 100.0))) : 0;
-            view.CommitFill.Background = highPressure ? _palette.DangerText : accent.BarSubtleFill;
+            double commitW = commitPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (commitPct / 100.0))) : 0;
+            SetBar(view.CommitFill, commitW, highPressure ? _palette.DangerText : accent.BarSubtleFill);
 
-            view.PhysicalFill.Width = physPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (physPct / 100.0))) : 0;
-            view.PhysicalFill.Background = activeFill;
+            double physW = physPct > 0.5f ? Math.Max(3.0, Math.Round(StdMemoryBarDip * (physPct / 100.0))) : 0;
+            SetBar(view.PhysicalFill, physW, activeFill);
         }
     }
 
@@ -1698,22 +1459,20 @@ public partial class OverlayBarWindow : Window
         bool downActive = net.DownloadBytesPerSec >= 1024;
         bool upActive = net.UploadBytesPerSec >= 1024;
 
-        view.DownArrow.Foreground = downActive ? _palette.NetDownAccent : _palette.MutedText;
-        view.DownValueRun.Text = downVal;
-        view.DownValueRun.Foreground = downActive
+        SetTextBlockForeground(view.DownArrow, downActive ? _palette.NetDownAccent : _palette.MutedText);
+        Brush downValBrush = downActive
             ? (_palette.ColoredNetNumbers ? _palette.NetDownAccent : _palette.PrimaryText)
             : _palette.MutedText;
-        view.DownUnitRun.Text = sp + downUnit;
-        view.DownUnitRun.Foreground = _palette.UnitText;
+        SetRun(view.DownValueRun, downVal, downValBrush);
+        SetRun(view.DownUnitRun, sp + downUnit, _palette.UnitText);
 
         // 上传与下载使用相同的活跃主色/语义色与字号权重，视觉完全对称
-        view.UpArrow.Foreground = upActive ? _palette.NetUpAccent : _palette.MutedText;
-        view.UpValueRun.Text = upVal;
-        view.UpValueRun.Foreground = upActive
+        SetTextBlockForeground(view.UpArrow, upActive ? _palette.NetUpAccent : _palette.MutedText);
+        Brush upValBrush = upActive
             ? (_palette.ColoredNetNumbers ? _palette.NetUpAccent : _palette.PrimaryText)
             : _palette.MutedText;
-        view.UpUnitRun.Text = sp + upUnit;
-        view.UpUnitRun.Foreground = _palette.UnitText;
+        SetRun(view.UpValueRun, upVal, upValBrush);
+        SetRun(view.UpUnitRun, sp + upUnit, _palette.UnitText);
     }
 
     private void ApplyThemeChrome()
@@ -1748,16 +1507,16 @@ public partial class OverlayBarWindow : Window
 
         _isDraggingUnlocked = true;
         _hasDraggedUnlocked = false;
-        _dragStartCursorPx = System.Windows.Forms.Cursor.Position;
+        _dragStartCursorPx = NativeMethods.GetCursorScreenPosition();
         _dragStartOffsetDip = _config.HorizontalOffsetDip;
         DockBorder.CaptureMouse();
     }
 
-    private void DockBorder_MouseMove(object sender, System.Windows.Input.MouseEventArgs e)
+    private void DockBorder_MouseMove(object sender, MouseEventArgs e)
     {
         if (!_isDraggingUnlocked || _currentTaskbar is null) return;
 
-        var nowPx = System.Windows.Forms.Cursor.Position;
+        var nowPx = NativeMethods.GetCursorScreenPosition();
         int dxPx = nowPx.X - _dragStartCursorPx.X;
         if (!_hasDraggedUnlocked && Math.Abs(dxPx) < 5) return;
 
@@ -1789,6 +1548,6 @@ public partial class OverlayBarWindow : Window
     private void DockBorder_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
     {
         e.Handled = true;
-        _showContextMenu(System.Windows.Forms.Cursor.Position);
+        _showContextMenu(NativeMethods.GetCursorScreenPosition());
     }
 }

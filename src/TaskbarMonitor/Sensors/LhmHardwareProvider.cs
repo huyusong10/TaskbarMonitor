@@ -16,6 +16,8 @@ public sealed class LhmHardwareProvider : IDisposable
     private readonly Computer _computer;
     private readonly Win32CpuFallback _cpuFallback = new();
     private bool _opened;
+    private bool _gpuGroupEnabled;
+    private float? _lastFallbackCpuLoad;
 
     public bool IsPawnIoInstalled { get; private set; }
     public string PawnIoVersionText { get; private set; } = "未安装";
@@ -23,10 +25,12 @@ public sealed class LhmHardwareProvider : IDisposable
 
     public LhmHardwareProvider()
     {
+        // 启动阶段不开启 IsGpuEnabled：避免在核显休眠或无非 N 卡时加载 ~125MB Intel LevelZero/IGC 与 nvapi64，
+        // 亦防止启动瞬间唤醒处于 D3 休眠的物理显卡；仅在检测到活跃（D0）Intel/AMD 物理卡时按需延迟开启
         _computer = new Computer
         {
             IsCpuEnabled = true,
-            IsGpuEnabled = true,
+            IsGpuEnabled = false,
             IsMotherboardEnabled = false,
             IsMemoryEnabled = false,
             IsStorageEnabled = false,
@@ -71,10 +75,27 @@ public sealed class LhmHardwareProvider : IDisposable
 
     public (DeviceMetrics? Cpu, List<DeviceMetrics> NonNvidiaGpus) Sample(
         IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> physicalAdapters,
-        bool includeDetails = false)
+        bool includeDetails = false,
+        bool isAdHocRefresh = false)
     {
         var gpus = new List<DeviceMetrics>();
+        var emittedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         DeviceMetrics? cpu = null;
+
+        // 仅当存在至少一块处于活跃（非 D3）态的 Intel/AMD 物理显卡时，才延迟启用 LHM GPU 采集组
+        if (_opened && !_gpuGroupEnabled && physicalAdapters.Any(a => (a.IsIntel || a.IsAmd) && !a.IsSleeping))
+        {
+            try
+            {
+                _computer.IsGpuEnabled = true;
+                _gpuGroupEnabled = true;
+                AppLogger.Info("检测到活跃 Intel/AMD 物理显卡，已按需启用 LHM GPU 采集组");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("延迟启用 LHM GPU 采集组失败", ex);
+            }
+        }
 
         if (_opened)
         {
@@ -82,30 +103,54 @@ public sealed class LhmHardwareProvider : IDisposable
             {
                 if (hw.HardwareType == HardwareType.Cpu)
                 {
-                    cpu = SampleCpu(hw, includeDetails);
+                    cpu = SampleCpu(hw, includeDetails, isAdHocRefresh);
                 }
-                else if (hw.HardwareType is HardwareType.GpuIntel or HardwareType.GpuAmd)
+                else if (_gpuGroupEnabled && hw.HardwareType is HardwareType.GpuIntel or HardwareType.GpuAmd)
                 {
                     var gpu = SampleNonNvidiaGpu(hw, physicalAdapters, includeDetails);
                     if (gpu is not null)
                     {
+                        emittedIds.Add(gpu.Id);
                         gpus.Add(gpu);
                     }
                 }
-                // HardwareType.GpuNvidia 明确跳过，不调用 hw.Update()
+                // HardwareType.GpuNvidia 明确跳过，绝不调用 hw.Update()
+            }
+        }
+
+        // 处于 D3 休眠的 Intel/AMD 物理显卡直接依据 cfgmgr32 输出稳定休眠槽位，不触发 LHM 显卡组加载与硬件唤醒
+        foreach (var adapter in physicalAdapters)
+        {
+            if (!adapter.IsIntel && !adapter.IsAmd) continue;
+            string stableId = $"gpu:{adapter.InstanceId}";
+            if (emittedIds.Contains(stableId)) continue;
+
+            if (adapter.IsSleeping)
+            {
+                gpus.Add(new DeviceMetrics(
+                    Id: stableId,
+                    ShortName: HardwareFormatter.ShortenGpuName(adapter.FriendlyName),
+                    FullName: adapter.FriendlyName,
+                    IsGpu: true,
+                    TemperatureC: null,
+                    PowerW: 0f,
+                    ClockMHz: null,
+                    LoadPercent: 0f,
+                    IsSleeping: true,
+                    SourceNote: "CfgMgr (D3 休眠跳过 LHM 显卡组)"));
             }
         }
 
         // 兜底：若 LHM 打开失败或未识别到 CPU，仍通过 Win32 原生接口提供 CPU 频率与占用率
         if (cpu is null)
         {
-            cpu = BuildFallbackCpu(includeDetails);
+            cpu = BuildFallbackCpu(includeDetails, isAdHocRefresh);
         }
 
         return (cpu, gpus);
     }
 
-    private DeviceMetrics SampleCpu(IHardware cpuHw, bool includeDetails)
+    private DeviceMetrics SampleCpu(IHardware cpuHw, bool includeDetails, bool isAdHocRefresh)
     {
         try
         {
@@ -172,16 +217,17 @@ public sealed class LhmHardwareProvider : IDisposable
         float? load = FindSensorValue(sensors, SensorType.Load, "CPU Total")
                       ?? FindSensorValue(sensors, SensorType.Load, "CPU Core Max");
 
-        // 无 PawnIO 时的透明降级补齐：频率或占用率缺失则由 Win32 原生接口无缝兜底
+        // 无 PawnIO 时的透明降级补齐：仅在 LHM 未返回频率或占用率时才调 Win32 兜底，平时零额外系统调用
         bool usedFallback = !IsPawnIoInstalled || (!temp.HasValue && !power.HasValue);
         if (!maxCoreClock.HasValue)
         {
             maxCoreClock = Win32CpuFallback.SampleMaxClockMHz();
         }
-        float? win32Load = _cpuFallback.SampleCpuLoadPercent();
         if (!load.HasValue)
         {
-            load = win32Load;
+            load = isAdHocRefresh && _lastFallbackCpuLoad.HasValue
+                ? _lastFallbackCpuLoad
+                : (_lastFallbackCpuLoad = _cpuFallback.SampleCpuLoadPercent() ?? _lastFallbackCpuLoad);
         }
 
         CpuDetailInfo? detail = includeDetails
@@ -211,10 +257,12 @@ public sealed class LhmHardwareProvider : IDisposable
             CpuDetail: detail);
     }
 
-    private DeviceMetrics BuildFallbackCpu(bool includeDetails)
+    private DeviceMetrics BuildFallbackCpu(bool includeDetails, bool isAdHocRefresh)
     {
         float? clock = Win32CpuFallback.SampleMaxClockMHz();
-        float? load = _cpuFallback.SampleCpuLoadPercent();
+        float? load = isAdHocRefresh && _lastFallbackCpuLoad.HasValue
+            ? _lastFallbackCpuLoad
+            : (_lastFallbackCpuLoad = _cpuFallback.SampleCpuLoadPercent() ?? _lastFallbackCpuLoad);
         CpuDetailInfo? detail = includeDetails
             ? new CpuDetailInfo(null, null, null, null, null, null, Environment.ProcessorCount, IsFallbackMode: true)
             : null;

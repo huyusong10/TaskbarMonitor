@@ -30,6 +30,7 @@ internal sealed class NetworkSensorProvider : IDisposable
     private long _lastTxBytes;
     private long _lastTimestamp;
     private bool _hasBaseline;
+    private NetworkMetrics? _lastMetrics;
 
     public NetworkSensorProvider()
     {
@@ -42,10 +43,20 @@ internal sealed class NetworkSensorProvider : IDisposable
         _needsRescan = true;
     }
 
-    public NetworkMetrics Sample(bool forceRescan = false)
+    public NetworkMetrics Sample(bool forceRescan = false, bool isAdHocRefresh = false)
     {
         try
         {
+            // 按需展开补采若距上次主采样不足 400ms，直接复用上次速率，避免短时间窗口把实时网速归零
+            if (isAdHocRefresh && _hasBaseline && _lastMetrics is not null && !_needsRescan)
+            {
+                double sinceLastSec = (Stopwatch.GetTimestamp() - _lastTimestamp) / (double)Stopwatch.Frequency;
+                if (sinceLastSec < 0.4)
+                {
+                    return _lastMetrics;
+                }
+            }
+
             if (_needsRescan || forceRescan)
             {
                 RescanTargets();
@@ -54,7 +65,8 @@ internal sealed class NetworkSensorProvider : IDisposable
             if (_cachedTargets.Count == 0)
             {
                 _hasBaseline = false;
-                return new NetworkMetrics(0, 0, "无活动网络连接", IsFallbackVirtual: false);
+                _lastMetrics = new NetworkMetrics(0, 0, "无活动网络连接", IsFallbackVirtual: false);
+                return _lastMetrics;
             }
 
             long totalRx = 0;
@@ -98,7 +110,8 @@ internal sealed class NetworkSensorProvider : IDisposable
             _lastTimestamp = now;
             _hasBaseline = true;
 
-            return new NetworkMetrics(rxRate, txRate, _cachedSummary, _cachedIsFallback);
+            _lastMetrics = new NetworkMetrics(rxRate, txRate, _cachedSummary, _cachedIsFallback);
+            return _lastMetrics;
         }
         catch
         {
@@ -174,22 +187,28 @@ internal sealed class NetworkSensorProvider : IDisposable
         return nic.Name.Contains("-000", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsLikelyPhysicalAdapter(NetworkInterface nic)
+    private static bool IsLikelyPhysicalAdapter(NetworkInterface nic) =>
+        IsPhysicalAdapterCandidate(nic.NetworkInterfaceType, nic.Name, nic.Description);
+
+    /// <summary>
+    /// 纯逻辑物理网卡候选判定（排除 NDIS -000x 过滤层与常见虚拟/TUN 驱动），独立暴露供单元测试回归
+    /// </summary>
+    internal static bool IsPhysicalAdapterCandidate(NetworkInterfaceType type, string name, string description)
     {
-        if (nic.NetworkInterfaceType is not NetworkInterfaceType.Ethernet
-                                    and not NetworkInterfaceType.Wireless80211
-                                    and not NetworkInterfaceType.GigabitEthernet
-                                    and not NetworkInterfaceType.FastEthernetT)
+        if (type is not NetworkInterfaceType.Ethernet
+                and not NetworkInterfaceType.Wireless80211
+                and not NetworkInterfaceType.GigabitEthernet
+                and not NetworkInterfaceType.FastEthernetT)
         {
             return false;
         }
 
-        if (HasFilterDriverSuffix(nic)) return false;
+        if (name.Contains("-000", StringComparison.OrdinalIgnoreCase)) return false;
 
-        string combined = $"{nic.Name} {nic.Description}";
         foreach (string kw in ExcludedKeywords)
         {
-            if (combined.Contains(kw, StringComparison.OrdinalIgnoreCase))
+            if (name.Contains(kw, StringComparison.OrdinalIgnoreCase) ||
+                description.Contains(kw, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }

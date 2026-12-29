@@ -4,22 +4,22 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
-    <UseWindowsForms>true</UseWindowsForms>
-    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <PlatformTarget>x64</PlatformTarget>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>..\..\assets\app.ico</ApplicationIcon>
     <AssemblyName>TaskbarMonitor</AssemblyName>
     <RootNamespace>TaskbarMonitor</RootNamespace>
-    <!-- 默认采用框架依赖发布，配合目标机 .NET 10 Desktop Runtime 保持 5MB 以内体积 -->
+    <!-- 默认采用框架依赖发布，配合目标机 .NET 10 Desktop Runtime 保持精简体积；彻底不引 WinForms -->
     <SelfContained>false</SelfContained>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
-    <!-- 与 exe 图标共享同一份 app.ico 作为系统托盘图标唯一真相源 -->
-    <EmbeddedResource Include="..\..\assets\app.ico" LogicalName="TaskbarMonitor.app.ico" />
+    <!-- 仅向单元测试项目暴露内部纯逻辑类型，避免为了测试破坏模块封装边界 -->
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>TaskbarMonitor.Tests</_Parameter1>
+    </AssemblyAttribute>
   </ItemGroup>
 
 </Project>

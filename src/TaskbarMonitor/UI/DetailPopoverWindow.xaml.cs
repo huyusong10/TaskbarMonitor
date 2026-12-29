@@ -11,13 +11,6 @@ using TaskbarMonitor.Formatting;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Taskbar;
-using Brush = System.Windows.Media.Brush;
-using Brushes = System.Windows.Media.Brushes;
-using Color = System.Windows.Media.Color;
-using FontFamily = System.Windows.Media.FontFamily;
-using Orientation = System.Windows.Controls.Orientation;
-using Point = System.Windows.Point;
-using Rectangle = System.Windows.Shapes.Rectangle;
 
 namespace TaskbarMonitor.UI;
 
@@ -29,12 +22,14 @@ namespace TaskbarMonitor.UI;
 public partial class DetailPopoverWindow : Window
 {
     private readonly AppConfig _config;
-    private readonly Action<System.Drawing.Point> _openSettingsMenu;
+    private readonly Action<NativeMethods.POINT> _openSettingsMenu;
     private readonly Action<bool> _onVisibilityChanged;
 
     private IntPtr _hwnd;
     private bool _hasShownOnce;
-    private bool _isLightTheme;
+    private bool? _lastLightTheme;
+    private int _lastPosX = int.MinValue;
+    private int _lastPosY = int.MinValue;
     private long _lastOpenedTickMs;
     private long _lastDeactivatedTickMs;
     private PopoverPalette _palette = PopoverPalette.Light;
@@ -144,9 +139,9 @@ public partial class DetailPopoverWindow : Window
     /// </summary>
     public bool WasJustClosed => (Environment.TickCount64 - _lastDeactivatedTickMs) < 240;
 
-    public DetailPopoverWindow(
+    internal DetailPopoverWindow(
         AppConfig config,
-        Action<System.Drawing.Point> openSettingsMenu,
+        Action<NativeMethods.POINT> openSettingsMenu,
         Action<bool> onVisibilityChanged)
     {
         _config = config;
@@ -176,17 +171,19 @@ public partial class DetailPopoverWindow : Window
 
     private bool ShouldUseLightPopover() =>
         TaskbarTracker.IsSystemTaskbarLightTheme() &&
-        _config.ColorTheme is not (TaskbarColorTheme.Obsidian or TaskbarColorTheme.CyberCyan);
+        !BarThemePalette.PrefersDarkPopover(_config.ColorTheme);
 
     public void ShowAnchoredTo(OverlayBarWindow anchor, HardwareSnapshot? snapshot)
     {
-        ApplyTheme(ShouldUseLightPopover());
+        ApplyTheme(ShouldUseLightPopover(), force: false);
         if (snapshot is not null)
         {
             RenderSnapshot(snapshot);
         }
 
         _lastOpenedTickMs = Environment.TickCount64;
+        _lastPosX = int.MinValue;
+        _lastPosY = int.MinValue;
 
         if (!_hasShownOnce)
         {
@@ -217,14 +214,15 @@ public partial class DetailPopoverWindow : Window
     public void HidePopover()
     {
         if (Visibility != Visibility.Visible) return;
-        Visibility = Visibility.Collapsed;
+        // 使用 Hide()（Hidden）而非 Collapsed，避免 WPF 重建窗口尺寸测量时将透明层宽度清零
+        Hide();
         _onVisibilityChanged(false);
     }
 
     public void UpdateIfOpen(HardwareSnapshot snapshot, OverlayBarWindow anchor)
     {
         if (!IsOpen) return;
-        ApplyTheme(ShouldUseLightPopover());
+        ApplyTheme(ShouldUseLightPopover(), force: false);
         RenderSnapshot(snapshot);
         UpdateLayout();
         PositionAboveAnchor(anchor);
@@ -238,7 +236,7 @@ public partial class DetailPopoverWindow : Window
         var barRect = anchor.GetBoundsPx();
         double scale = tb.Scale;
 
-        int popW = (int)Math.Round((ActualWidth > 0 ? ActualWidth : Width) * scale);
+        int popW = (int)Math.Round(Math.Max(ActualWidth, 406.0) * scale);
         int popH = (int)Math.Round((ActualHeight > 0 ? ActualHeight : 420) * scale);
         int gapPx = (int)Math.Round(2 * scale);
 
@@ -252,6 +250,11 @@ public partial class DetailPopoverWindow : Window
 
         int yPx = Math.Max(tb.MonitorRectPx.Top + 4, tb.TaskbarRectPx.Top - popH + (int)Math.Round(8 * scale) - gapPx);
 
+        // 位置未变化时跳过 SetWindowPos，避免每秒刷新抖动
+        if (xPx == _lastPosX && yPx == _lastPosY) return;
+        _lastPosX = xPx;
+        _lastPosY = yPx;
+
         NativeMethods.SetWindowPos(
             _hwnd,
             NativeMethods.HWND_TOPMOST,
@@ -259,12 +262,13 @@ public partial class DetailPopoverWindow : Window
             yPx,
             0,
             0,
-            NativeMethods.SWP_NOSIZE);
+            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOCOPYBITS);
     }
 
-    private void ApplyTheme(bool isLight)
+    private void ApplyTheme(bool isLight, bool force)
     {
-        _isLightTheme = isLight;
+        if (!force && _lastLightTheme == isLight) return;
+        _lastLightTheme = isLight;
         _palette = isLight ? PopoverPalette.Light : PopoverPalette.Dark;
 
         OuterShell.Background = _palette.ShellBg;
@@ -281,7 +285,7 @@ public partial class DetailPopoverWindow : Window
         PawnIoBannerText.Foreground = _palette.WarnText;
     }
 
-    private void StyleHeaderButton(System.Windows.Controls.Button btn)
+    private void StyleHeaderButton(Button btn)
     {
         btn.Background = _palette.ButtonBg;
         btn.BorderBrush = _palette.ButtonBorder;
@@ -387,7 +391,7 @@ public partial class DetailPopoverWindow : Window
         {
             Height = 6,
             CornerRadius = new CornerRadius(3),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             Width = Math.Round(trackWidth * (commitPct / 100.0)),
             Background = commitPct >= 90f ? _palette.DangerText : _palette.RamSubtle
         });
@@ -395,7 +399,7 @@ public partial class DetailPopoverWindow : Window
         {
             Height = 6,
             CornerRadius = new CornerRadius(3),
-            HorizontalAlignment = System.Windows.HorizontalAlignment.Left,
+            HorizontalAlignment = HorizontalAlignment.Left,
             Width = Math.Round(trackWidth * (physPct / 100.0)),
             Background = physBrush
         });
@@ -821,7 +825,7 @@ public partial class DetailPopoverWindow : Window
         };
     }
 
-    private void Window_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
+    private void Window_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape)
         {
@@ -844,7 +848,7 @@ public partial class DetailPopoverWindow : Window
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e)
     {
-        var pos = System.Windows.Forms.Cursor.Position;
+        var pos = NativeMethods.GetCursorScreenPosition();
         HidePopover();
         _openSettingsMenu(pos);
     }

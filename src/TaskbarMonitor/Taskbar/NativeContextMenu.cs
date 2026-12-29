@@ -1,40 +1,34 @@
-using System.Windows.Forms;
+using System.Windows.Interop;
 
 namespace TaskbarMonitor.Taskbar;
 
 /// <summary>
 /// 纯 Win32 原生右键菜单（CreatePopupMenu + TrackPopupMenuEx + uxtheme 深浅主题同步）。
-/// 彻底替代 WinForms 老式自绘 ContextMenuStrip，使常驻条右键与系统托盘右键呈现真正的 Windows 11 原生圆角与阴影风格。
+/// 使用 WPF 原生 HwndSource 作为独立隐藏消息窗宿主，零 WinForms 依赖，
+/// 确保常驻条右键呈现真正的 Windows 11 原生圆角阴影与系统深浅色风格。
 /// </summary>
 internal sealed class NativeContextMenu : IDisposable
 {
-    private readonly MenuHostWindow _hostWindow = new();
+    private const int WS_POPUP = unchecked((int)0x80000000);
+    private const int WS_EX_TOOLWINDOW = 0x00000080;
+
+    private readonly HwndSource _hostSource;
     private bool _isOpen;
+    private bool _disposed;
 
-    private sealed class MenuHostWindow : NativeWindow, IDisposable
+    public NativeContextMenu()
     {
-        public MenuHostWindow()
+        // 创建独立隐藏消息窗（不带 WS_EX_NOACTIVATE），保证 TrackPopupMenuEx 正常获焦与点外部自动收起
+        var parameters = new HwndSourceParameters("TaskbarMonitor_MenuHost")
         {
-            // 创建独立隐藏消息窗（不带 WS_EX_NOACTIVATE），保证 TrackPopupMenuEx 获焦与点外部自动收起
-            CreateHandle(new CreateParams
-            {
-                Caption = "TaskbarMonitor_MenuHost",
-                X = -32000,
-                Y = -32000,
-                Width = 0,
-                Height = 0,
-                Style = unchecked((int)0x80000000), // WS_POPUP
-                ExStyle = 0x00000080                // WS_EX_TOOLWINDOW
-            });
-        }
-
-        public void Dispose()
-        {
-            if (Handle != IntPtr.Zero)
-            {
-                DestroyHandle();
-            }
-        }
+            PositionX = -32000,
+            PositionY = -32000,
+            Width = 0,
+            Height = 0,
+            WindowStyle = WS_POPUP,
+            ExtendedWindowStyle = WS_EX_TOOLWINDOW
+        };
+        _hostSource = new HwndSource(parameters);
     }
 
     internal sealed class MenuBuilder
@@ -109,9 +103,9 @@ internal sealed class NativeContextMenu : IDisposable
         }
     }
 
-    public void ShowAt(System.Drawing.Point screenPoint, Action<MenuBuilder> buildMenu)
+    public void ShowAt(NativeMethods.POINT screenPoint, Action<MenuBuilder> buildMenu)
     {
-        if (_isOpen || _hostWindow.Handle == IntPtr.Zero) return;
+        if (_disposed || _isOpen || _hostSource.Handle == IntPtr.Zero) return;
 
         _isOpen = true;
         IntPtr hRoot = NativeMethods.CreatePopupMenu();
@@ -130,15 +124,15 @@ internal sealed class NativeContextMenu : IDisposable
             buildMenu(builder);
 
             // MSDN 规范：TrackPopupMenuEx 前置 SetForegroundWindow，结束后投递 WM_NULL，确保点外部立即收起
-            _ = NativeMethods.SetForegroundWindow(_hostWindow.Handle);
+            _ = NativeMethods.SetForegroundWindow(_hostSource.Handle);
             uint selectedId = NativeMethods.TrackPopupMenuEx(
                 hRoot,
                 NativeMethods.TPM_LEFTALIGN | NativeMethods.TPM_RIGHTBUTTON | NativeMethods.TPM_RETURNCMD | NativeMethods.TPM_NONOTIFY,
                 screenPoint.X,
                 screenPoint.Y,
-                _hostWindow.Handle,
+                _hostSource.Handle,
                 IntPtr.Zero);
-            _ = NativeMethods.PostMessage(_hostWindow.Handle, NativeMethods.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+            _ = NativeMethods.PostMessage(_hostSource.Handle, NativeMethods.WM_NULL, IntPtr.Zero, IntPtr.Zero);
 
             if (selectedId != 0 && actions.TryGetValue(selectedId, out var callback))
             {
@@ -155,6 +149,8 @@ internal sealed class NativeContextMenu : IDisposable
 
     public void Dispose()
     {
-        _hostWindow.Dispose();
+        if (_disposed) return;
+        _disposed = true;
+        _hostSource.Dispose();
     }
 }

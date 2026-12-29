@@ -31,6 +31,10 @@ public sealed class HardwareMonitorService : IDisposable
     private MemoryMetrics? _cachedMemory;
     private BatteryMetrics? _cachedBattery;
     private long _lastBatteryTick = -BatteryDivideTicks;
+    private List<DevicePowerMonitor.DisplayAdapterPowerInfo> _lastAdapters = [];
+    private DeviceMetrics? _lastCpu;
+    private List<DeviceMetrics> _lastGpus = [];
+    private NetworkMetrics? _lastNetwork;
     private bool _disposed;
 
     public bool IsPawnIoInstalled => _lhmProvider.IsPawnIoInstalled;
@@ -43,23 +47,28 @@ public sealed class HardwareMonitorService : IDisposable
         }
     }
 
-    public HardwareSnapshot Collect(bool includeDetails = false)
+    /// <summary>
+    /// 采集整机硬件快照。
+    /// isAdHocRefresh=true（展开详情面板瞬间补采）不递增主节拍、不向 60 秒历史队列写入重复点，
+    /// 并保留网速与 CPU 兜底基线，避免点击面板造成网速归零或曲线时间轴畸变。
+    /// </summary>
+    public HardwareSnapshot Collect(bool includeDetails = false, bool isAdHocRefresh = false)
     {
         lock (_syncLock)
         {
             if (_disposed)
             {
-                return new HardwareSnapshot(null, null, [], null, null, [], false, DateTime.Now, "已释放");
+                return new HardwareSnapshot(null, null, [], null, null, [], false, DateTime.Now, null);
             }
 
-            long tick = _tickIndex++;
-            bool rescanTopology = tick == 0 || (tick % TopologyRescanTicks == 0);
+            long tick = isAdHocRefresh ? _tickIndex : _tickIndex++;
+            bool rescanTopology = !isAdHocRefresh && (tick == 0 || (tick % TopologyRescanTicks == 0));
 
             // 快频（每 1 拍）：物理显卡电源态、CPU、GPU 与实时网速
             var adapters = _powerMonitor.GetPhysicalDisplayAdapters(forceRescan: rescanTopology);
-            var (cpu, nonNvidiaGpus) = _lhmProvider.Sample(adapters, includeDetails);
+            var (cpu, nonNvidiaGpus) = _lhmProvider.Sample(adapters, includeDetails, isAdHocRefresh);
             var nvidiaGpus = _nvidiaProvider.Sample(adapters, includeDetails);
-            var network = _networkProvider.Sample(forceRescan: rescanTopology);
+            var network = _networkProvider.Sample(forceRescan: rescanTopology, isAdHocRefresh: isAdHocRefresh);
 
             // 中频（每 2 拍，详情展开或首拍立即刷新）：内存物理占用与提交页
             if (_cachedMemory is null || includeDetails || (tick % MemoryDivideTicks == 0))
@@ -71,7 +80,7 @@ public sealed class HardwareMonitorService : IDisposable
             BatteryMetrics? battery = null;
             if (includeDetails)
             {
-                if (tick - _lastBatteryTick >= BatteryDivideTicks)
+                if (_cachedBattery is null || tick - _lastBatteryTick >= BatteryDivideTicks)
                 {
                     _cachedBattery = BatterySensorProvider.Sample(includePowerRate: true);
                     _lastBatteryTick = tick;
@@ -83,29 +92,51 @@ public sealed class HardwareMonitorService : IDisposable
             allGpus.AddRange(nonNvidiaGpus);
             allGpus.AddRange(nvidiaGpus);
 
-            var primaryGpu = allGpus.LastOrDefault(g => !g.IsSleeping) ?? allGpus.LastOrDefault();
-            if (_history.Count >= HistoryCapacity)
+            if (!isAdHocRefresh)
             {
-                _history.Dequeue();
+                var primaryGpu = allGpus.LastOrDefault(g => !g.IsSleeping) ?? allGpus.LastOrDefault();
+                if (_history.Count >= HistoryCapacity)
+                {
+                    _history.Dequeue();
+                }
+                _history.Enqueue(new TelemetryHistoryPoint(
+                    CpuTempC: cpu?.TemperatureC,
+                    CpuPowerW: cpu?.PowerW,
+                    PrimaryGpuTempC: primaryGpu?.TemperatureC,
+                    PrimaryGpuPowerW: primaryGpu?.PowerW));
             }
-            _history.Enqueue(new TelemetryHistoryPoint(
-                CpuTempC: cpu?.TemperatureC,
-                CpuPowerW: cpu?.PowerW,
-                PrimaryGpuTempC: primaryGpu?.TemperatureC,
-                PrimaryGpuPowerW: primaryGpu?.PowerW));
 
-            var historyCopy = _history.ToArray();
-            string diag = BuildDiagnosticSummary(adapters, cpu, _cachedMemory, allGpus, network);
+            _lastAdapters = adapters;
+            _lastCpu = cpu;
+            _lastGpus = allGpus;
+            _lastNetwork = network;
+
+            // 详情面板收起期间不做数组拷贝与诊断文本拼接，将常驻热路径分配压至最低
+            IReadOnlyList<TelemetryHistoryPoint> historyView = includeDetails
+                ? _history.ToArray()
+                : [];
+
             return new HardwareSnapshot(
                 Cpu: cpu,
                 Memory: _cachedMemory,
                 Gpus: allGpus,
                 Network: network,
                 Battery: battery,
-                History: historyCopy,
+                History: historyView,
                 IsPawnIoInstalled: _lhmProvider.IsPawnIoInstalled,
                 Timestamp: DateTime.Now,
-                DiagnosticSummary: diag);
+                DiagnosticSummary: null);
+        }
+    }
+
+    /// <summary>
+    /// 仅在用户点击右键“传感器与降级状态”时按需拼接诊断文本，避免每秒热路径构造大字符串
+    /// </summary>
+    public string GetDiagnosticSummary()
+    {
+        lock (_syncLock)
+        {
+            return BuildDiagnosticSummary(_lastAdapters, _lastCpu, _cachedMemory, _lastGpus, _lastNetwork);
         }
     }
 

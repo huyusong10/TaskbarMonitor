@@ -12,8 +12,12 @@ namespace TaskbarMonitor.Sensors;
 /// </summary>
 public sealed class NvidiaGpuProvider : IDisposable
 {
+    private const long InitRetryCooldownMs = 15_000;
+
     private readonly List<GpuEntry> _entries = [];
     private bool _initialized;
+    private long _lastInitFailureTickMs;
+    private string? _lastLoggedFailure;
 
     private sealed class GpuEntry
     {
@@ -59,24 +63,32 @@ public sealed class NvidiaGpuProvider : IDisposable
             return;
         }
 
+        if (_lastInitFailureTickMs != 0 && Environment.TickCount64 - _lastInitFailureTickMs < InitRetryCooldownMs)
+        {
+            return;
+        }
+
         try
         {
             int rc = NvmlNative.Init();
             if (rc != NvmlNative.NVML_SUCCESS)
             {
-                StatusNote = $"NVML 初始化失败 (rc={rc})";
-                AppLogger.Warn(StatusNote);
+                RecordInitFailure($"NVML 初始化失败 (rc={rc})");
+                return;
+            }
+
+            if (NvmlNative.DeviceGetCount(out uint count) != NvmlNative.NVML_SUCCESS || count == 0)
+            {
+                // 驱动重置期间可能短暂返回 0，释放后进入冷却重探，不永久锁死为空列表
+                try { _ = NvmlNative.Shutdown(); } catch { }
+                RecordInitFailure("NVML 暂未枚举到显卡，将在冷却后重试");
                 return;
             }
 
             _initialized = true;
+            _lastInitFailureTickMs = 0;
+            _lastLoggedFailure = null;
             _entries.Clear();
-
-            if (NvmlNative.DeviceGetCount(out uint count) != NvmlNative.NVML_SUCCESS || count == 0)
-            {
-                StatusNote = "NVML 未枚举到显卡";
-                return;
-            }
 
             byte[] nameBuf = new byte[128];
             for (uint i = 0; i < count; i++)
@@ -93,23 +105,27 @@ public sealed class NvidiaGpuProvider : IDisposable
                     fullName = Encoding.UTF8.GetString(nameBuf, 0, zero >= 0 ? zero : nameBuf.Length).Trim();
                 }
 
+                uint? domain = null;
                 uint? bus = null;
                 uint? dev = null;
-                string id = $"nv:index:{i}";
                 if (NvmlNative.DeviceGetPciInfo(handle, out var pci) == NvmlNative.NVML_SUCCESS)
                 {
+                    domain = pci.Domain;
                     bus = pci.Bus;
                     dev = pci.Device;
-                    id = $"nv:pci:{pci.Domain:X4}:{pci.Bus:X2}:{pci.Device:X2}";
                 }
+
+                // 与 D3 休眠态共用同一套 PnP InstanceId 标识，防止显卡唤醒后 ID 漂移导致用户隐藏配置失效
+                var matchedAdapter = MatchNvidiaAdapter(nvAdapters, bus, dev);
+                string id = BuildStableGpuId(matchedAdapter, domain, bus, dev, i);
 
                 _entries.Add(new GpuEntry
                 {
                     Id = id,
                     FullName = fullName,
                     ShortName = HardwareFormatter.ShortenGpuName(fullName),
-                    PciBus = bus,
-                    PciDevice = dev,
+                    PciBus = bus ?? matchedAdapter?.PciBus,
+                    PciDevice = dev ?? matchedAdapter?.PciDevice,
                     Handle = handle
                 });
             }
@@ -119,14 +135,55 @@ public sealed class NvidiaGpuProvider : IDisposable
         }
         catch (DllNotFoundException)
         {
-            StatusNote = "未找到 nvml.dll";
-            AppLogger.Warn(StatusNote);
+            RecordInitFailure("未找到 nvml.dll");
         }
         catch (Exception ex)
         {
-            StatusNote = $"NVML 异常: {ex.Message}";
-            AppLogger.Error("NVML 初始化异常", ex);
+            RecordInitFailure($"NVML 异常: {ex.Message}", ex);
         }
+    }
+
+    private void RecordInitFailure(string message, Exception? ex = null)
+    {
+        _lastInitFailureTickMs = Environment.TickCount64;
+        StatusNote = message;
+        if (!string.Equals(_lastLoggedFailure, message, StringComparison.Ordinal))
+        {
+            _lastLoggedFailure = message;
+            if (ex is not null) AppLogger.Error(message, ex);
+            else AppLogger.Warn(message);
+        }
+    }
+
+    internal static DevicePowerMonitor.DisplayAdapterPowerInfo? MatchNvidiaAdapter(
+        IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> nvAdapters,
+        uint? pciBus,
+        uint? pciDevice)
+    {
+        return nvAdapters.FirstOrDefault(a =>
+                   pciBus.HasValue && a.PciBus == pciBus &&
+                   (!pciDevice.HasValue || !a.PciDevice.HasValue || a.PciDevice == pciDevice))
+               ?? (nvAdapters.Count == 1 ? nvAdapters[0] : null);
+    }
+
+    internal static string BuildStableGpuId(
+        DevicePowerMonitor.DisplayAdapterPowerInfo? matchedAdapter,
+        uint? pciDomain,
+        uint? pciBus,
+        uint? pciDevice,
+        uint fallbackIndex)
+    {
+        if (matchedAdapter is not null)
+        {
+            return $"nv:{matchedAdapter.InstanceId}";
+        }
+
+        if (pciDomain.HasValue && pciBus.HasValue && pciDevice.HasValue)
+        {
+            return $"nv:pci:{pciDomain.Value:X4}:{pciBus.Value:X2}:{pciDevice.Value:X2}";
+        }
+
+        return $"nv:index:{fallbackIndex}";
     }
 
     public List<DeviceMetrics> Sample(
@@ -139,10 +196,7 @@ public sealed class NvidiaGpuProvider : IDisposable
 
         foreach (var entry in _entries)
         {
-            var matchedAdapter = nvAdapters.FirstOrDefault(a =>
-                entry.PciBus.HasValue && a.PciBus == entry.PciBus &&
-                (!entry.PciDevice.HasValue || !a.PciDevice.HasValue || a.PciDevice == entry.PciDevice))
-                ?? (nvAdapters.Count == 1 ? nvAdapters[0] : null);
+            var matchedAdapter = MatchNvidiaAdapter(nvAdapters, entry.PciBus, entry.PciDevice);
 
             if (matchedAdapter is { IsSleeping: true })
             {

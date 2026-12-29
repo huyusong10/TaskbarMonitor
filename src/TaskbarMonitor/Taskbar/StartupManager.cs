@@ -17,24 +17,7 @@ public static class StartupManager
 
     public static bool IsEnabled()
     {
-        try
-        {
-            var psi = new ProcessStartInfo("schtasks.exe", $"/Query /TN \"{TaskName}\"")
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true
-            };
-            using var proc = Process.Start(psi);
-            if (proc is null) return false;
-            proc.WaitForExit(3000);
-            return proc.ExitCode == 0;
-        }
-        catch
-        {
-            return false;
-        }
+        return RunSchtasks($"/Query /TN \"{TaskName}\"", timeoutMs: 3000, out _);
     }
 
     public static bool SetEnabled(bool enable, out string error)
@@ -44,7 +27,7 @@ public static class StartupManager
         {
             if (!enable)
             {
-                bool deleted = RunSchtasks($"/Delete /TN \"{TaskName}\" /F", out error);
+                bool deleted = RunSchtasks($"/Delete /TN \"{TaskName}\" /F", timeoutMs: 5000, out error);
                 if (deleted) AppLogger.Info("已关闭开机自启计划任务");
                 return deleted;
             }
@@ -110,7 +93,7 @@ public static class StartupManager
             try
             {
                 File.WriteAllText(tempXml, xml, Encoding.Unicode);
-                bool created = RunSchtasks($"/Create /TN \"{TaskName}\" /XML \"{tempXml}\" /F", out error);
+                bool created = RunSchtasks($"/Create /TN \"{TaskName}\" /XML \"{tempXml}\" /F", timeoutMs: 5000, out error);
                 if (created) AppLogger.Info($"已启用开机自启计划任务: {exePath}");
                 return created;
             }
@@ -127,31 +110,51 @@ public static class StartupManager
         }
     }
 
-    private static bool RunSchtasks(string args, out string error)
+    private static bool RunSchtasks(string args, int timeoutMs, out string error)
     {
         error = string.Empty;
-        var psi = new ProcessStartInfo("schtasks.exe", args)
+        try
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        using var proc = Process.Start(psi);
-        if (proc is null)
+            var psi = new ProcessStartInfo("schtasks.exe", args)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null)
+            {
+                error = "无法启动 schtasks.exe";
+                return false;
+            }
+
+            // 并发消费标准输出与错误流，防止输出超过 4KB 管道缓冲区引发子进程死锁
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+
+            if (!proc.WaitForExit(timeoutMs))
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                error = $"schtasks 执行超时 ({timeoutMs}ms)";
+                return false;
+            }
+
+            string stderr = stderrTask.Wait(1000) ? stderrTask.Result : string.Empty;
+            _ = stdoutTask.Wait(500);
+
+            if (proc.ExitCode != 0)
+            {
+                error = string.IsNullOrWhiteSpace(stderr) ? $"退出码 {proc.ExitCode}" : stderr.Trim();
+                return false;
+            }
+
+            return true;
+        }
+        catch (Exception ex)
         {
-            error = "无法启动 schtasks.exe";
+            error = ex.Message;
             return false;
         }
-
-        string stderr = proc.StandardError.ReadToEnd();
-        proc.WaitForExit(5000);
-        if (proc.ExitCode != 0)
-        {
-            error = string.IsNullOrWhiteSpace(stderr) ? $"退出码 {proc.ExitCode}" : stderr.Trim();
-            return false;
-        }
-
-        return true;
     }
 }

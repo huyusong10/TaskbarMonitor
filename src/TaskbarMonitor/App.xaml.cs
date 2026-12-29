@@ -2,14 +2,14 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Threading;
 using TaskbarMonitor.Infrastructure;
 using TaskbarMonitor.Models;
 using TaskbarMonitor.Sensors;
 using TaskbarMonitor.Taskbar;
 using TaskbarMonitor.UI;
-using Application = System.Windows.Application;
-using MessageBox = System.Windows.MessageBox;
 
 namespace TaskbarMonitor;
 
@@ -25,6 +25,8 @@ public partial class App : Application
 
     private Mutex? _singleInstanceMutex;
     private EventWaitHandle? _activateEvent;
+    private Task? _activateListenerTask;
+    private readonly SemaphoreSlim _pollWakeup = new(0, 1);
     private AppConfig _config = null!;
     private HardwareMonitorService _monitorService = null!;
     private TaskbarTracker _taskbarTracker = null!;
@@ -35,12 +37,17 @@ public partial class App : Application
     private CancellationTokenSource? _pollingCts;
     private HardwareSnapshot? _latestSnapshot;
     private volatile bool _isDetailOpen;
+    private volatile int _refreshIntervalMs = 1000;
     // 缓存开机自启状态，避免每次右键弹出菜单在 UI 线程同步拉起 schtasks.exe 导致严重卡顿
     private volatile bool _isStartupEnabled;
     private int _envRefreshPending;
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // 常驻条为 1fps 平面文字渲染，使用进程级软件渲染可避免 WPF 加载约 147MB 显卡 D3D9 着色器编译模块并降低常驻内存，
+        // 同时防止笔记本上 WPF 持有硬件 D3D 上下文干扰独显休眠
+        RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
+
         base.OnStartup(e);
         RegisterGlobalExceptionHandlers();
         NativeContextMenu.EnableSystemThemeMenus();
@@ -57,6 +64,7 @@ public partial class App : Application
         AppLogger.Info($"TaskbarMonitor 启动 (Process={Environment.ProcessPath})");
 
         _config = AppConfig.Load();
+        _refreshIntervalMs = _config.RefreshIntervalMs;
         _monitorService = new HardwareMonitorService();
         _taskbarTracker = new TaskbarTracker();
         _nativeMenu = new NativeContextMenu();
@@ -102,7 +110,7 @@ public partial class App : Application
         try
         {
             _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
-            _ = Task.Run(() =>
+            _activateListenerTask = Task.Run(() =>
             {
                 WaitHandle[] handles = [_activateEvent, ct.WaitHandle];
                 while (!ct.IsCancellationRequested)
@@ -190,10 +198,10 @@ public partial class App : Application
 
         _detailPopover.ShowAnchoredTo(_overlayWindow, _latestSnapshot);
 
-        // 展开瞬间立即在后台补采一帧含扩展详情（显存、风扇、大小核、电池）的实时数据
+        // 展开瞬间立即在后台按需补采扩展详情（isAdHocRefresh=true 避免重置网速基准或向 60s 历史塞重复点）
         _ = Task.Run(() =>
         {
-            var detailed = _monitorService.Collect(includeDetails: true);
+            var detailed = _monitorService.Collect(includeDetails: true, isAdHocRefresh: true);
             _latestSnapshot = detailed;
             Dispatcher.BeginInvoke(() =>
             {
@@ -225,7 +233,8 @@ public partial class App : Application
                     DispatcherPriority.Normal,
                     ct);
 
-                await Task.Delay(_config.RefreshIntervalMs, ct);
+                // 等待当前采样周期，支持右键修改刷新率后立即唤醒生效
+                _ = await _pollWakeup.WaitAsync(_refreshIntervalMs, ct);
             }
         }
         catch (OperationCanceledException)
@@ -241,7 +250,7 @@ public partial class App : Application
         }
     }
 
-    private void ShowNativeMenuAt(System.Drawing.Point screenPoint)
+    private void ShowNativeMenuAt(NativeMethods.POINT screenPoint)
     {
         _detailPopover.HidePopover();
         // 右键菜单弹出期间暂停常驻条自动置顶，防止 Z-order 守卫把条体顶到系统菜单上方
@@ -415,7 +424,7 @@ public partial class App : Application
             }, isChecked: _config.ColorTheme == TaskbarColorTheme.CyberCyan);
         });
 
-        // 4. 刷新频率
+        // 5. 刷新频率
         menu.AddSubMenu("刷新频率", sub =>
         {
             foreach (int ms in RefreshIntervalsMs)
@@ -424,7 +433,12 @@ public partial class App : Application
                 sub.AddItem($"{interval / 1000} 秒", () =>
                 {
                     _config.RefreshIntervalMs = interval;
+                    _refreshIntervalMs = interval;
                     _config.Save();
+                    if (_pollWakeup.CurrentCount == 0)
+                    {
+                        _pollWakeup.Release();
+                    }
                 }, isChecked: _config.RefreshIntervalMs == interval);
             }
         });
@@ -506,7 +520,7 @@ public partial class App : Application
         // 7. 诊断与退出
         menu.AddItem("传感器与降级状态", () =>
         {
-            string info = _latestSnapshot?.DiagnosticSummary ?? "正在初始化采集服务，请稍候重试。";
+            string info = _monitorService.GetDiagnosticSummary();
             if (!_monitorService.IsPawnIoInstalled)
             {
                 info += "\n\n提示：当前系统未检测到 PawnIO 驱动，CPU 温度与功耗已自动降级。可运行 winget install -e --id namazso.PawnIO 安装后重启。";
@@ -536,8 +550,11 @@ public partial class App : Application
         AppLogger.Info("TaskbarMonitor 正常退出");
 
         _pollingCts?.Cancel();
-        _pollingCts?.Dispose();
+        // 先等待后台二次唤出监听线程退出 WaitAny，避免释放 EventWaitHandle / CTS 触发竞态 ObjectDisposedException
+        try { _activateListenerTask?.Wait(500); } catch { }
 
+        _pollingCts?.Dispose();
+        _pollWakeup.Dispose();
         _activateEvent?.Dispose();
         _taskbarTracker?.Dispose();
         _monitorService?.Dispose();

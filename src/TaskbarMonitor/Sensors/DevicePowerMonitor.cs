@@ -91,26 +91,47 @@ public sealed class DevicePowerMonitor
         uint ulFlags);
 
     /// <summary>
-    /// 读取所有在位物理 PCI 显示适配器及其最新电源状态；仅在首次或 forceRescan 时重新枚举设备元信息
+    /// 读取所有在位物理 PCI 显示适配器及其最新电源状态；仅在首次、forceRescan 或缓存句柄失效时重新枚举
     /// </summary>
     public List<DisplayAdapterPowerInfo> GetPhysicalDisplayAdapters(bool forceRescan = false)
     {
+        bool rescanned = false;
         if (!_hasScanned || forceRescan)
         {
             _cachedAdapters = ScanPhysicalAdapters();
             _hasScanned = true;
+            rescanned = true;
         }
 
         var result = new List<DisplayAdapterPowerInfo>(_cachedAdapters.Count);
+        bool anyHandleFailed = false;
         foreach (var item in _cachedAdapters)
         {
-            var state = ReadPowerState(item.DevInst);
+            var state = ReadPowerState(item.DevInst, out bool ok);
+            if (!ok) anyHandleFailed = true;
             result.Add(new DisplayAdapterPowerInfo(
                 item.InstanceId,
                 item.FriendlyName,
                 item.PciBus,
                 item.PciDevice,
                 state));
+        }
+
+        // 显卡驱动重置或外接显卡热插拔会使旧 devInst 失效，检测到读取失败时立即自愈重扫一次
+        if (anyHandleFailed && !rescanned)
+        {
+            _cachedAdapters = ScanPhysicalAdapters();
+            result.Clear();
+            foreach (var item in _cachedAdapters)
+            {
+                var state = ReadPowerState(item.DevInst, out _);
+                result.Add(new DisplayAdapterPowerInfo(
+                    item.InstanceId,
+                    item.FriendlyName,
+                    item.PciBus,
+                    item.PciDevice,
+                    state));
+            }
         }
 
         return result;
@@ -165,19 +186,22 @@ public sealed class DevicePowerMonitor
         return list;
     }
 
-    private DevicePowerState ReadPowerState(uint devInst)
+    private DevicePowerState ReadPowerState(uint devInst, out bool succeeded)
     {
         uint size = (uint)_powerBuf.Length;
         if (CM_Get_DevNode_PropertyW(devInst, in DEVPKEY_Device_PowerData, out _, _powerBuf, ref size, 0) == CR_SUCCESS
             && size >= 8)
         {
+            succeeded = true;
             uint raw = BitConverter.ToUInt32(_powerBuf, 4);
             if (raw <= 4)
             {
                 return (DevicePowerState)raw;
             }
+            return DevicePowerState.Unspecified;
         }
 
+        succeeded = false;
         return DevicePowerState.Unspecified;
     }
 

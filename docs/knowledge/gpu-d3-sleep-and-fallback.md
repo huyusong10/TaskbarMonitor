@@ -21,8 +21,8 @@ summary: "改 CPU/GPU 传感器采集、LHM 开关、NVML 调用、核显负载�
 ## 当前方案与边界
 
 - **物理显卡白名单 + 零唤醒前置判定**：[DevicePowerMonitor.cs](../../src/TaskbarMonitor/Sensors/DevicePowerMonitor.cs) 仅保留 `PCI\` 开头的物理显示适配器；任何 GPU 轮询前先判 `IsSleeping`（`>= D3`），休眠时直接输出等宽灰调休眠快照，绝不触发驱动调用。
-- **NVIDIA 独显完全绕过 LHM 轮询**：[LhmHardwareProvider.cs](../../src/TaskbarMonitor/Sensors/LhmHardwareProvider.cs) 严禁对 `HardwareType.GpuNvidia` 调用 `Update()`；NVIDIA 统一由 [NvidiaGpuProvider.cs](../../src/TaskbarMonitor/Sensors/NvidiaGpuProvider.cs) 直调系统驱动自带 `nvml.dll`（天然兼容 RTX 40/50 系，全部 N 卡均处于 D3 时连 `nvmlInit_v2` 也延迟到唤醒后再初始化）。
-- **按需精简 LHM 模块**：`Computer` 仅开启 `IsCpuEnabled` 与 `IsGpuEnabled`，关闭主板、硬盘、网卡、内存、控制器扫描，避免唤醒休眠机械盘与高 CPU 耗时。
+- **NVIDIA 独显完全绕过 LHM 轮询且 ID 跨休眠稳定**：[LhmHardwareProvider.cs](../../src/TaskbarMonitor/Sensors/LhmHardwareProvider.cs) 严禁对 `HardwareType.GpuNvidia` 调用 `Update()`；NVIDIA 统一由 [NvidiaGpuProvider.cs](../../src/TaskbarMonitor/Sensors/NvidiaGpuProvider.cs) 直调系统驱动自带 `nvml.dll`（天然兼容 RTX 40/50 系，全部 N 卡均处于 D3 时连 `nvmlInit_v2` 也延迟到唤醒后再初始化，初始化失败带 15 秒退避防日志风暴）。休眠态与唤醒态统一使用 `nv:{PnP InstanceId}` 作为稳定标识，确保用户隐藏显卡配置跨 D3/D0 不失效。
+- **按需延迟启用 LHM 显卡组**：`Computer` 启动期仅开启 `IsCpuEnabled = true`，关闭 `IsGpuEnabled` 与主板/硬盘/网卡/内存/控制器扫描。处于 D3 休眠的 Intel/AMD 显卡直接依据 `DevicePowerMonitor` 输出休眠槽位；仅当检测到至少一块活跃（D0）Intel/AMD 物理卡时才动态置 `IsGpuEnabled = true`，避免在核显休眠台式机或纯 N 卡主机上白载 ~125 MB Intel Level Zero/IGC 与 NVAPI 驱动模块并防止启动唤醒休眠卡。
 - **异构 CPU 与 Intel 核显口径**：CPU 频率排除 `Bus Speed` 后取所有核心最大值（反映 P 核真实睿频，避免 E 核拉低均值）；Intel 核显占用率在缺失 `GPU Core` Load 时取所有 `D3D*` 负载最大值（与任务管理器一致）。
 - **全链路降级**：无 PawnIO 或 LHM 异常时，[Win32CpuFallback.cs](../../src/TaskbarMonitor/Sensors/Win32CpuFallback.cs) 用 `GetSystemTimes` 和 `CallNtPowerInformation` 接管 CPU 负载与频率；详情面板按需隐藏缺失字段，无物理卡时自动减少列数与卡片。
 
