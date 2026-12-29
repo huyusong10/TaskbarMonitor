@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
 using TaskbarMonitor.Infrastructure;
@@ -19,6 +20,7 @@ public partial class App : Application
 {
     private const string SingleInstanceMutexName = @"Local\TaskbarMonitor_UI_SingleInstance_v2";
     private const string ActivateEventName = @"Local\TaskbarMonitor_ActivateEvent_v1";
+    private const string ProjectHomeUrl = "https://github.com/huyusong10/TaskbarMonitor";
 
     private static readonly int[] RefreshIntervalsMs = [1000, 2000, 3000];
     private static readonly int[] TempThresholdsC = [75, 80, 85, 90];
@@ -510,6 +512,39 @@ public partial class App : Application
         return ver is not null ? $"{ver.Major}.{ver.Minor}.{ver.Build}" : "1.0.0";
     }
 
+    private static string? GetBuildCommitShortHash()
+    {
+        var infoAttr = typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>();
+        string? raw = infoAttr?.InformationalVersion;
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        int plusIdx = raw.IndexOf('+');
+        if (plusIdx < 0 || plusIdx + 1 >= raw.Length) return null;
+        string rev = raw[(plusIdx + 1)..];
+        return rev.Length > 7 ? rev[..7] : rev;
+    }
+
+    private static void ShowAboutDialog()
+    {
+        string version = GetAppVersionText();
+        string? commit = GetBuildCommitShortHash();
+        string versionLine = string.IsNullOrEmpty(commit)
+            ? $"TaskbarMonitor v{version}"
+            : $"TaskbarMonitor v{version} ({commit})";
+        string configMode = AppConfig.IsPortableConfigActive ? "便携模式（程序目录）" : "用户目录模式";
+        string arch = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
+
+        string body =
+            $"{versionLine}\n" +
+            "面向 Windows 11 的轻量任务栏硬件监控常驻条\n\n" +
+            $"运行环境：{RuntimeInformation.FrameworkDescription} ({arch})\n" +
+            $"程序目录：{AppContext.BaseDirectory}\n" +
+            $"配置模式：{configMode}\n" +
+            $"配置文件：{AppConfig.ActiveConfigFilePath}\n" +
+            $"项目主页：{ProjectHomeUrl}";
+
+        MessageBox.Show(body, "关于 TaskbarMonitor", MessageBoxButton.OK, MessageBoxImage.Information);
+    }
+
     private static void LaunchPawnIoInstaller()
     {
         try
@@ -864,6 +899,8 @@ public partial class App : Application
                 AppLogger.Warn("打开日志目录失败", ex);
             }
         });
+
+        menu.AddItem($"关于 TaskbarMonitor (v{GetAppVersionText()})", ShowAboutDialog);
 
         menu.AddSeparator();
         menu.AddItem("退出", Shutdown);
