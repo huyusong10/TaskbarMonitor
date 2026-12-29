@@ -24,6 +24,7 @@ public sealed class HardwareMonitorService : IDisposable
     private readonly LhmHardwareProvider _lhmProvider = new();
     private readonly NvidiaGpuProvider _nvidiaProvider = new();
     private readonly NetworkSensorProvider _networkProvider = new();
+    private readonly PdhCpuUtilitySampler _pdhCpuSampler = new();
     private readonly SystemProcessSampler _processSampler = new();
     private readonly Queue<TelemetryHistoryPoint> _history = new(HistoryCapacity);
     private readonly Dictionary<string, Queue<GpuHistoryPoint>> _gpuHistories = new(StringComparer.OrdinalIgnoreCase);
@@ -46,6 +47,7 @@ public sealed class HardwareMonitorService : IDisposable
         lock (_syncLock)
         {
             _lhmProvider.Open();
+            _pdhCpuSampler.Initialize();
         }
     }
 
@@ -76,11 +78,20 @@ public sealed class HardwareMonitorService : IDisposable
             long tick = isAdHocRefresh ? _tickIndex : _tickIndex++;
             bool rescanTopology = !isAdHocRefresh && (tick == 0 || (tick % TopologyRescanTicks == 0));
 
-            // 主节拍每拍顺手刷新极轻的每核负载基线（1.5KB 内核数组，耗时 < 0.05ms），确保点开 CPU 瞬间零等待
+            // 主节拍每拍刷新 PDH 全核硬件效能计数（~0.4ms，与任务管理器口径一致）；若 PDH 不可用则回退墙钟 Idle 差分
             if (!isAdHocRefresh)
             {
-                _processSampler.UpdatePerCoreLoadsTick();
+                if (_pdhCpuSampler.IsReady)
+                {
+                    _pdhCpuSampler.UpdateTick();
+                }
+                else
+                {
+                    _processSampler.UpdatePerCoreLoadsTick();
+                }
             }
+
+            var (pdhTotalCpuPct, pdhPerCoreLoads) = _pdhCpuSampler.GetCachedSnapshot();
 
             bool needCpuDetails = detailScope == DetailSectionKind.Cpu;
             bool needGpuDetails = detailScope == DetailSectionKind.Gpu;
@@ -104,16 +115,23 @@ public sealed class HardwareMonitorService : IDisposable
                 isAdHocRefresh: isAdHocRefresh,
                 includeDetails: needNetworkDetails);
 
-            // 按需补充 CPU 每核负载（直接复用常驻缓存）与 Top 5 进程（仅 CPU 分区展开时）
+            // 用任务管理器同源的 PDH % Processor Utility 修正 CPU 总占用，避免 Win11 VBS/异构核心下 LHM 滴答计数误报 1%
+            if (cpu is not null && pdhTotalCpuPct.HasValue)
+            {
+                cpu = cpu with { LoadPercent = pdhTotalCpuPct.Value };
+            }
+
+            // 按需补充 CPU 每核负载（优先 PDH 全核硬件效能，兜底墙钟 Idle 差分）与基于 CycleTime 的 Top 5 进程
             if (needCpuDetails && cpu is not null)
             {
-                var (perCoreLoads, topCpuProcs, procCount, threadCount, _) = _processSampler.SampleCpuDetails();
+                var (fallbackCoreLoads, topCpuProcs, procCount, threadCount, _) = _processSampler.SampleCpuDetails(cpu.LoadPercent);
+                var effectiveCores = pdhPerCoreLoads.Count > 0 ? pdhPerCoreLoads : fallbackCoreLoads;
                 var baseDetail = cpu.CpuDetail ?? new CpuDetailInfo(null, null, null, null, null, null, Environment.ProcessorCount, false);
                 cpu = cpu with
                 {
                     CpuDetail = baseDetail with
                     {
-                        PerCoreLoads = perCoreLoads,
+                        PerCoreLoads = effectiveCores,
                         TopProcesses = topCpuProcs,
                         ProcessCount = procCount > 0 ? procCount : null,
                         ThreadCount = threadCount > 0 ? threadCount : null,
@@ -246,6 +264,7 @@ public sealed class HardwareMonitorService : IDisposable
     {
         var sb = new StringBuilder();
         sb.AppendLine(CultureInfo.InvariantCulture, $"CPU 采集：{_lhmProvider.StatusNote}");
+        sb.AppendLine(CultureInfo.InvariantCulture, $"全核负载：{_pdhCpuSampler.StatusNote}");
         sb.AppendLine(CultureInfo.InvariantCulture, $"NVIDIA 采集：{_nvidiaProvider.StatusNote}");
         if (memory is not null)
         {
@@ -279,6 +298,7 @@ public sealed class HardwareMonitorService : IDisposable
         {
             if (_disposed) return;
             _disposed = true;
+            _pdhCpuSampler.Dispose();
             _nvidiaProvider.Dispose();
             _lhmProvider.Dispose();
             _networkProvider.Dispose();

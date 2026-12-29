@@ -33,6 +33,8 @@ internal static class NativeMethods
     public const uint WM_LBUTTONUP = 0x0202;
     public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_CAPTURECHANGED = 0x0215;
+    public const uint WM_DPICHANGED = 0x02E0;
+    public const uint WM_DPICHANGED_AFTERPARENT = 0x02E3;
 
     public const int IDC_ARROW = 32512;
     public const byte AC_SRC_OVER = 0x00;
@@ -298,6 +300,9 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFOEX lpmi);
 
+    [DllImport("user32.dll")]
+    public static extern uint GetDpiForWindow(IntPtr hwnd);
+
     [DllImport("shcore.dll")]
     public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 
@@ -326,6 +331,19 @@ internal static class NativeMethods
     public static extern void FlushMenuThemes();
 
     public static POINT GetCursorScreenPosition() => GetCursorPos(out var pt) ? pt : default;
+
+    /// <summary>
+    /// 优先取目标窗口当前实时 DPI（修改系统缩放比例时 Shell_TrayWnd 立即生效），取不到再退回显示器有效 DPI
+    /// </summary>
+    public static uint GetEffectiveWindowDpi(IntPtr hwnd, IntPtr hMonitor)
+    {
+        if (hwnd != IntPtr.Zero)
+        {
+            uint winDpi = GetDpiForWindow(hwnd);
+            if (winDpi >= 96) return winDpi;
+        }
+        return GetMonitorDpi(hMonitor);
+    }
 
     public static uint GetMonitorDpi(IntPtr hMonitor)
     {

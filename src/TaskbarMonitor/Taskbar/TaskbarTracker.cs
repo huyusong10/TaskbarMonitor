@@ -16,12 +16,13 @@ internal sealed class TaskbarTracker : IDisposable
         IntPtr MonitorHandle,
         IntPtr TaskbarHandle,
         NativeMethods.RECT MonitorRectPx,
+        NativeMethods.RECT MonitorWorkAreaPx,
         NativeMethods.RECT TaskbarRectPx,
         int? TrayAreaLeftPx,
         uint Dpi,
         bool IsAutoHideCollapsed)
     {
-        public double Scale => Dpi / 96.0;
+        public double Scale => Math.Max(1.0, Dpi / 96.0);
         public string DisplayLabel => IsPrimary ? $"{DeviceName} (主显示器)" : DeviceName;
     }
 
@@ -98,7 +99,7 @@ internal sealed class TaskbarTracker : IDisposable
             return null;
         }
 
-        uint dpi = NativeMethods.GetMonitorDpi(hMon);
+        uint dpi = NativeMethods.GetEffectiveWindowDpi(taskbarHwnd, hMon);
         int? trayLeftPx = FindTrayAreaLeftPx(taskbarHwnd, tbRect, isPrimary);
 
         int visibleTop = Math.Max(tbRect.Top, monInfo.rcMonitor.Top);
@@ -111,6 +112,7 @@ internal sealed class TaskbarTracker : IDisposable
             MonitorHandle: hMon,
             TaskbarHandle: taskbarHwnd,
             MonitorRectPx: monInfo.rcMonitor,
+            MonitorWorkAreaPx: monInfo.rcWork,
             TaskbarRectPx: tbRect,
             TrayAreaLeftPx: trayLeftPx,
             Dpi: dpi,

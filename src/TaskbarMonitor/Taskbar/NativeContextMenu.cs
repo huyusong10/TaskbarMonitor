@@ -123,6 +123,17 @@ internal sealed class NativeContextMenu : IDisposable
             var builder = new MenuBuilder(hRoot, actions, subMenus, startId: 100);
             buildMenu(builder);
 
+            // 多屏混合 DPI 适配：先将隐藏 0x0 宿主窗移至被右键点击的屏幕物理坐标，
+            // 使 PerMonitorV2 下 TrackPopupMenuEx 按目标显示器缩放比例原生渲染菜单（而非主屏 DPI）
+            _ = NativeMethods.SetWindowPos(
+                _hostSource.Handle,
+                IntPtr.Zero,
+                screenPoint.X,
+                screenPoint.Y,
+                0,
+                0,
+                NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+
             // MSDN 规范：TrackPopupMenuEx 前置 SetForegroundWindow，结束后投递 WM_NULL，确保点外部立即收起
             _ = NativeMethods.SetForegroundWindow(_hostSource.Handle);
             uint selectedId = NativeMethods.TrackPopupMenuEx(

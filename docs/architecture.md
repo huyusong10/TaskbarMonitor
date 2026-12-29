@@ -34,7 +34,7 @@ flowchart LR
 
 | 采集域 | 主采集通道 | 降级与保护边界 | 深入依据 |
 | :--- | :--- | :--- | :--- |
-| CPU | `LibreHardwareMonitorLib 0.9.6`（内置 PawnIO 驱动） | 未装 PawnIO 或 LHM 缺失时由 [Win32CpuFallback.cs](../src/TaskbarMonitor/Sensors/Win32CpuFallback.cs)（`GetSystemTimes` 与 `CallNtPowerInformation`）接管频率与负载，仅温功耗显示 `--`；大小核频率取全核最高值 | [GPU 休眠与降级](knowledge/gpu-d3-sleep-and-fallback.md) |
+| CPU | `LibreHardwareMonitorLib 0.9.6`（内置 PawnIO 驱动）+ 原生 [PdhCpuUtilitySampler.cs](../src/TaskbarMonitor/Sensors/PdhCpuUtilitySampler.cs) | 温度、功耗与 P/E 核频率由 LHM 读取（未装 PawnIO 时由 [Win32CpuFallback.cs](../src/TaskbarMonitor/Sensors/Win32CpuFallback.cs) 兜底频率）；总负载与每逻辑核负载优先采任务管理器同源 `PDH % Processor Utility`，进程排行采硬件 `CycleTime` 差分，规避 Win11 VBS/异构核心下传统滴答仅在 Core 0 记账的缺陷 | [GPU 休眠与降级](knowledge/gpu-d3-sleep-and-fallback.md) |
 | NVIDIA 独显 | 直调驱动自带 `nvml.dll`（[NvidiaGpuProvider.cs](../src/TaskbarMonitor/Sensors/NvidiaGpuProvider.cs)） | 轮询前先经 [DevicePowerMonitor.cs](../src/TaskbarMonitor/Sensors/DevicePowerMonitor.cs) 查 `DEVPKEY_Device_PowerData`，D3 休眠时延迟初始化并跳过查询；无 N 卡静默跳过 | [GPU 休眠与降级](knowledge/gpu-d3-sleep-and-fallback.md) |
 | Intel 核显 / AMD GPU | LHM `GpuIntel`（IGCL/D3D）与 `GpuAmd` | 同样受 D3 休眠拦截；Intel 核显无 `GPU Core` 负载时按任务管理器口径取所有 `D3D*` 引擎最大值；无物理卡时不生成槽位 | [GPU 休眠与降级](knowledge/gpu-d3-sleep-and-fallback.md) |
 | 内存 RAM | Win32 `GetPerformanceInfo`（[MemorySensorProvider.cs](../src/TaskbarMonitor/Sensors/MemorySensorProvider.cs)） | 免驱动零提权，一次调用获取物理占用、可用、缓存、提交页、提交上限/峰值与内核池 | 无外部驱动依赖 |

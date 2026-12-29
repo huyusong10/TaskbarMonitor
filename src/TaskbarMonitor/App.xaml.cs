@@ -85,6 +85,7 @@ public partial class App : Application
             onClickCancelled: () => _detailPopover.HidePopover(),
             onRightClick: ShowNativeMenuAt,
             onTaskbarRecreated: HandleTaskbarRecreated,
+            onDpiChanged: OnEnvironmentChanged,
             onDragOffsetChanged: () =>
             {
                 if (_detailPopover.IsOpen && _latestSnapshot is not null)
@@ -158,7 +159,8 @@ public partial class App : Application
         }
 
         uint dpi = _childHost.CurrentTaskbar.Dpi;
-        if (_barRenderer.TryRenderFrame(_latestSnapshot, _cachedSystemLightTheme, dpi, forceRender, out var pixels, out int w, out int h))
+        int tbHeightPx = _childHost.CurrentTaskbar.TaskbarRectPx.Height;
+        if (_barRenderer.TryRenderFrame(_latestSnapshot, _cachedSystemLightTheme, dpi, tbHeightPx, forceRender, out var pixels, out int w, out int h))
         {
             _childHost.Present(pixels, w, h);
         }
@@ -185,6 +187,11 @@ public partial class App : Application
             Interlocked.Exchange(ref _envRefreshPending, 0);
             _cachedSystemLightTheme = TaskbarTracker.IsSystemTaskbarLightTheme();
             AttachAndRenderBar(forceRender: true);
+            if (_detailPopover.IsOpen)
+            {
+                var refreshed = _barRenderer.FindSlotByKey(_detailPopover.ActiveSlot?.SlotKey);
+                _detailPopover.RepositionForDpiChange(_childHost, refreshed);
+            }
         }, DispatcherPriority.Normal);
     }
 

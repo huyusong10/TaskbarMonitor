@@ -80,6 +80,7 @@ internal sealed class TaskbarBarRenderer
     private int _rtbWidthPx;
     private int _rtbHeightPx;
     private uint _lastDpi;
+    private double _lastBarHeightDip = BarHeightDip;
     private bool _isDirty = true;
 
     private sealed class ComputeSlotView
@@ -265,12 +266,34 @@ internal sealed class TaskbarBarRenderer
     }
 
     /// <summary>
+    /// 按目标任务栏物理高度与当前缩放比例自适应条体逻辑高度（标准 Win11 48 DIP 任务栏稳取 38 DIP，紧凑任务栏自动收口防裁剪）
+    /// </summary>
+    internal static double ComputeBarHeightDip(int taskbarHeightPx, double scale)
+    {
+        if (taskbarHeightPx <= 0 || scale <= 0) return BarHeightDip;
+        double taskbarHeightDip = taskbarHeightPx / scale;
+        return Math.Clamp(Math.Floor(taskbarHeightDip - 8.0), 30.0, BarHeightDip);
+    }
+
+    /// <summary>
+    /// 计算分数缩放（125%/150%/175%/225%）下的向上取整像素画布尺寸，防止右侧与底边 1px 描边因四舍五入被切掉 0.25px
+    /// </summary>
+    internal static (int WidthPx, int HeightPx) ComputeRenderPixelSize(double widthDip, double heightDip, double scale)
+    {
+        double s = Math.Max(1.0, scale);
+        int wPx = Math.Max(32, (int)Math.Ceiling(widthDip * s));
+        int hPx = Math.Max(24, (int)Math.Ceiling(heightDip * s));
+        return (wPx, hPx);
+    }
+
+    /// <summary>
     /// 更新快照并按需光栅化；若帧像素未发生实质变化且未强制刷新，返回 false 供宿主跳过 UpdateLayeredWindow
     /// </summary>
     public bool TryRenderFrame(
         HardwareSnapshot? snapshot,
         bool isSystemLightTheme,
         uint dpi,
+        int taskbarHeightPx,
         bool forceRender,
         out byte[] pixels,
         out int widthPx,
@@ -294,9 +317,21 @@ internal sealed class TaskbarBarRenderer
             RenderSnapshot(snapshot);
         }
 
-        if (dpi != _lastDpi)
+        double scale = Math.Max(1.0, dpi / 96.0);
+        double barHeightDip = ComputeBarHeightDip(taskbarHeightPx, scale);
+
+        if (dpi != _lastDpi || Math.Abs(barHeightDip - _lastBarHeightDip) > 0.1)
         {
             _lastDpi = dpi;
+            _lastBarHeightDip = barHeightDip;
+            _dockBorder.Height = barHeightDip;
+
+            // 离屏 Visual 未挂在 HwndSource 下，必须显式同步 RootDpi 让 UseLayoutRounding 与 SnapsToDevicePixels
+            // 对齐到目标显示器的真实物理像素网格（覆盖 125%/150%/175%/200%/225% 及混合多屏 DPI）
+            VisualTreeHelper.SetRootDpi(_dockBorder, new DpiScale(scale, scale));
+
+            // 100% 屏走 Display 保证 GDI 级锐利像素对齐；125% 及以上高分屏走 Ideal 启用 DirectWrite 亚像素平滑字距
+            TextOptions.SetTextFormattingMode(_dockBorder, dpi <= 108 ? TextFormattingMode.Display : TextFormattingMode.Ideal);
             _isDirty = true;
         }
 
@@ -308,14 +343,13 @@ internal sealed class TaskbarBarRenderer
             return false;
         }
 
-        double scale = Math.Max(1.0, dpi / 96.0);
-        _dockBorder.Measure(new Size(double.PositiveInfinity, BarHeightDip));
-        double widthDip = Math.Ceiling(_dockBorder.DesiredSize.Width);
-        _dockBorder.Arrange(new Rect(0, 0, widthDip, BarHeightDip));
-        _dockBorder.UpdateLayout();
+        _dockBorder.Measure(new Size(double.PositiveInfinity, barHeightDip));
+        double desiredWidthDip = Math.Ceiling(_dockBorder.DesiredSize.Width);
+        (widthPx, heightPx) = ComputeRenderPixelSize(desiredWidthDip, barHeightDip, scale);
 
-        widthPx = Math.Max(32, (int)Math.Round(widthDip * scale));
-        heightPx = Math.Max(24, (int)Math.Round(BarHeightDip * scale));
+        // 用向上取整后的精确逻辑尺寸 Arrange，使外框 1px 描边严格贴合画布整数物理像素边缘
+        _dockBorder.Arrange(new Rect(0, 0, widthPx / scale, heightPx / scale));
+        _dockBorder.UpdateLayout();
         RebuildHitRegions(scale, widthPx);
 
         if (_rtb is null || _rtbWidthPx != widthPx || _rtbHeightPx != heightPx || Math.Abs(_rtb.DpiX - dpi) > 0.1)

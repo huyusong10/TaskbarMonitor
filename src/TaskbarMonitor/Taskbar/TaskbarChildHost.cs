@@ -18,6 +18,7 @@ internal sealed class TaskbarChildHost : IDisposable
     private readonly Action _onClickCancelled;
     private readonly Action<NativeMethods.POINT> _onRightClick;
     private readonly Action _onTaskbarRecreated;
+    private readonly Action _onDpiChanged;
     private readonly Action _onDragOffsetChanged;
 
     private readonly string _windowClassName;
@@ -57,6 +58,7 @@ internal sealed class TaskbarChildHost : IDisposable
         Action onClickCancelled,
         Action<NativeMethods.POINT> onRightClick,
         Action onTaskbarRecreated,
+        Action onDpiChanged,
         Action onDragOffsetChanged)
     {
         _config = config;
@@ -64,6 +66,7 @@ internal sealed class TaskbarChildHost : IDisposable
         _onClickCancelled = onClickCancelled;
         _onRightClick = onRightClick;
         _onTaskbarRecreated = onTaskbarRecreated;
+        _onDpiChanged = onDpiChanged;
         _onDragOffsetChanged = onDragOffsetChanged;
 
         _hInstance = NativeMethods.GetModuleHandleW(null);
@@ -448,6 +451,14 @@ internal sealed class TaskbarChildHost : IDisposable
             case NativeMethods.WM_RBUTTONUP:
                 _lastBarInteractionTickMs = Environment.TickCount64;
                 _onRightClick(NativeMethods.GetCursorScreenPosition());
+                return IntPtr.Zero;
+
+            case NativeMethods.WM_DPICHANGED_AFTERPARENT:
+                // Windows 设置中实时切换缩放比例（如 125% <-> 150% <-> 200%）或热插拔外接屏时由父任务栏立即通知，
+                // 避免依赖 DisplaySettingsChanged 遗漏纯缩放变更导致模糊或尺寸错位
+                _lastXRel = int.MinValue;
+                _lastYRel = int.MinValue;
+                _onDpiChanged();
                 return IntPtr.Zero;
         }
 

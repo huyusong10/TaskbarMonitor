@@ -45,12 +45,14 @@ internal sealed class SystemProcessSampler
         int Pid,
         string Name,
         long CreateTime,
+        ulong CycleTime,
         long TotalCpuTime100Ns,
         long WorkingSetPrivateBytes,
         int ThreadCount);
 
     private readonly record struct ProcessCpuBaseline(
         long CreateTime,
+        ulong CycleTime,
         long TotalCpuTime100Ns);
 
     [StructLayout(LayoutKind.Sequential)]
@@ -80,6 +82,7 @@ internal sealed class SystemProcessSampler
     private const int OffNextEntryOffset = 0x00;
     private const int OffNumberOfThreads = 0x04;
     private const int OffWorkingSetPrivateSize = 0x08;
+    private const int OffCycleTime = 0x18;
     private const int OffCreateTime = 0x20;
     private const int OffUserTime = 0x28;
     private const int OffKernelTime = 0x30;
@@ -171,8 +174,8 @@ internal sealed class SystemProcessSampler
     private static extern bool CloseHandle(IntPtr hObject);
 
     /// <summary>
-    /// 供常驻主节拍每秒顺手维护每核负载（仅读 1.5KB 内核数组，耗时 &lt; 0.05ms，不扫进程表），
-    /// 保证用户点击 CPU 槽位瞬间 0ms 即可呈现真实每核柱阵。
+    /// 兜底每核负载采样（当 PDH 不可用时启用）：
+    /// 采用墙钟时间减 Idle 差分（1 - dIdle/wall），避免 Windows 11 异构核心上 Kernel/User 滴答停摆导致 1..N 核恒报 0%。
     /// </summary>
     public void UpdatePerCoreLoadsTick()
     {
@@ -185,23 +188,27 @@ internal sealed class SystemProcessSampler
             double coreAge = _prevCoreTimestamp > 0 ? (now - _prevCoreTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
             if (_prevCoreSamples is not null && _prevCoreSamples.Length == curCores.Length && coreAge is >= 0.05 and <= MaxFreshBaselineAgeSec)
             {
+                double wall100Ns = coreAge * 10_000_000.0;
                 var coreLoads = new List<CoreLoadSample>(curCores.Length);
                 for (int i = 0; i < curCores.Length; i++)
                 {
                     long dIdle = curCores[i].IdleTime - _prevCoreSamples[i].IdleTime;
                     long dKernel = curCores[i].KernelTime - _prevCoreSamples[i].KernelTime;
                     long dUser = curCores[i].UserTime - _prevCoreSamples[i].UserTime;
+
+                    double activeWallPct = Math.Clamp((1.0 - dIdle / wall100Ns) * 100.0, 0.0, 100.0);
+                    double activeKernelPct = Math.Clamp(Math.Max(0, dKernel - dIdle) * 100.0 / wall100Ns, 0.0, activeWallPct);
+                    double userPct = Math.Clamp(activeWallPct - activeKernelPct, 0.0, 100.0);
+
+                    // 若传统 User+Kernel 完整记账（dKernel+dUser 覆盖墙钟），优先用其精准比例
                     long dTotal = dKernel + dUser;
-                    if (dTotal <= 0)
+                    if (dTotal >= wall100Ns * 0.85 && (dUser > 0 || dKernel > dIdle))
                     {
-                        coreLoads.Add(new CoreLoadSample(0f, 0f));
-                        continue;
+                        userPct = Math.Clamp(dUser * 100.0 / dTotal, 0.0, 100.0);
+                        activeKernelPct = Math.Clamp(Math.Max(0, dKernel - dIdle) * 100.0 / dTotal, 0.0, 100.0 - userPct);
                     }
 
-                    long dActiveKernel = Math.Max(0, dKernel - dIdle);
-                    float userPct = Math.Clamp((float)(dUser * 100.0 / dTotal), 0f, 100f);
-                    float kernelPct = Math.Clamp((float)(dActiveKernel * 100.0 / dTotal), 0f, 100f - userPct);
-                    coreLoads.Add(new CoreLoadSample(userPct, kernelPct));
+                    coreLoads.Add(new CoreLoadSample((float)userPct, (float)activeKernelPct));
                 }
                 _cachedPerCoreLoads = coreLoads;
             }
@@ -245,10 +252,11 @@ internal sealed class SystemProcessSampler
     }
 
     /// <summary>
-    /// 仅在 CPU 详情展开时按需采样 Top 5 CPU 进程与全机进程/线程总数（每核柱阵直接复用常驻缓存零等待）
+    /// 仅在 CPU 详情展开时按需采样 Top 5 CPU 进程与全机进程/线程总数：
+    /// 优先使用硬件 CycleTime 差分并按任务管理器同源 CPU 总负载归一化，彻底规避 Windows 11 传统滴答漏算多核进程（如 ffmpeg 报 0%）的缺陷。
     /// </summary>
     public (IReadOnlyList<CoreLoadSample> PerCoreLoads, IReadOnlyList<ProcessUsageEntry> TopCpuProcesses, int ProcessCount, int ThreadCount, bool JustInitializedBaseline)
-        SampleCpuDetails(int maxTopProcesses = 5)
+        SampleCpuDetails(float? authoritativeTotalCpuPct = null, int maxTopProcesses = 5)
     {
         lock (_lock)
         {
@@ -267,27 +275,36 @@ internal sealed class SystemProcessSampler
             double procAge = _prevProcessTimestamp > 0 ? (now - _prevProcessTimestamp) / (double)Stopwatch.Frequency : double.MaxValue;
             if (_prevProcessCpu is not null && procAge is >= 0.05 and <= MaxFreshBaselineAgeSec && procs.Count > 0)
             {
-                double capacity100Ns = procAge * 10_000_000.0 * Math.Max(1, Environment.ProcessorCount);
-                var rawMetrics = new List<(int Pid, string Name, double Metric)>(procs.Count);
+                var rawDeltas = new List<(int Pid, string Name, ulong DeltaCycles, long DeltaTime100Ns)>(procs.Count);
+                ulong idleDeltaCycles = 0;
+
                 foreach (var p in procs)
                 {
-                    if (p.Pid == 0) continue; // 排除 System Idle Process
-                    if (_prevProcessCpu.TryGetValue(p.Pid, out var prev) && prev.CreateTime == p.CreateTime)
+                    if (!_prevProcessCpu.TryGetValue(p.Pid, out var prev)) continue;
+                    if (p.Pid != 0 && prev.CreateTime != p.CreateTime) continue;
+
+                    ulong dCyc = p.CycleTime >= prev.CycleTime ? p.CycleTime - prev.CycleTime : 0;
+                    long dTime = Math.Max(0, p.TotalCpuTime100Ns - prev.TotalCpuTime100Ns);
+
+                    if (p.Pid == 0)
                     {
-                        long delta = p.TotalCpuTime100Ns - prev.TotalCpuTime100Ns;
-                        if (delta > 0)
-                        {
-                            double pct = Math.Clamp(delta * 100.0 / capacity100Ns, 0.0, 100.0);
-                            if (pct >= 0.05)
-                            {
-                                rawMetrics.Add((p.Pid, p.Name, pct));
-                            }
-                        }
+                        idleDeltaCycles = dCyc;
+                    }
+                    else if (dCyc > 0 || dTime > 0)
+                    {
+                        rawDeltas.Add((p.Pid, p.Name, dCyc, dTime));
                     }
                 }
 
+                var computed = ComputeProcessCpuPercentages(
+                    rawDeltas,
+                    idleDeltaCycles,
+                    authoritativeTotalCpuPct,
+                    procAge,
+                    Environment.ProcessorCount);
+
                 topCpu = AggregateTopProcesses(
-                    rawMetrics,
+                    computed,
                     maxTopProcesses,
                     totalReference: 100.0,
                     formatter: val => string.Create(CultureInfo.InvariantCulture, $"{val:F1}%"));
@@ -305,6 +322,57 @@ internal sealed class SystemProcessSampler
 
             return (_cachedPerCoreLoads, topCpu, procCount, threadCount, justInit);
         }
+    }
+
+    /// <summary>
+    /// 纯逻辑进程 CPU 占比换算：优先按硬件 CycleTime 占比乘以权威 CPU 总占用（与任务管理器口径一致），
+    /// 无 CycleTime 时自动回落传统 100ns 滴答差分；独立暴露供单元测试。
+    /// </summary>
+    internal static List<(int Pid, string Name, double Metric)> ComputeProcessCpuPercentages(
+        IReadOnlyList<(int Pid, string Name, ulong DeltaCycles, long DeltaTime100Ns)> deltas,
+        ulong idleDeltaCycles,
+        float? authoritativeTotalCpuPct,
+        double elapsedSeconds,
+        int logicalCoreCount)
+    {
+        var result = new List<(int Pid, string Name, double Metric)>(deltas.Count);
+        if (deltas.Count == 0) return result;
+
+        ulong activeCyclesSum = 0;
+        foreach (var d in deltas) activeCyclesSum += d.DeltaCycles;
+
+        if (activeCyclesSum > 0)
+        {
+            double totalScalePct = authoritativeTotalCpuPct.HasValue
+                ? Math.Clamp((double)authoritativeTotalCpuPct.Value, 0.0, 100.0)
+                : (idleDeltaCycles > 0
+                    ? Math.Clamp(activeCyclesSum * 100.0 / (activeCyclesSum + idleDeltaCycles), 0.0, 100.0)
+                    : 100.0);
+
+            foreach (var d in deltas)
+            {
+                if (d.DeltaCycles == 0) continue;
+                double pct = Math.Clamp((d.DeltaCycles / (double)activeCyclesSum) * totalScalePct, 0.0, 100.0);
+                if (pct >= 0.05)
+                {
+                    result.Add((d.Pid, d.Name, pct));
+                }
+            }
+            return result;
+        }
+
+        double capacity100Ns = Math.Max(0.05, elapsedSeconds) * 10_000_000.0 * Math.Max(1, logicalCoreCount);
+        foreach (var d in deltas)
+        {
+            if (d.DeltaTime100Ns <= 0) continue;
+            double pct = Math.Clamp(d.DeltaTime100Ns * 100.0 / capacity100Ns, 0.0, 100.0);
+            if (pct >= 0.05)
+            {
+                result.Add((d.Pid, d.Name, pct));
+            }
+        }
+
+        return result;
     }
 
     /// <summary>
@@ -540,8 +608,7 @@ internal sealed class SystemProcessSampler
         var map = new Dictionary<int, ProcessCpuBaseline>(procs.Count);
         foreach (var p in procs)
         {
-            if (p.Pid == 0) continue;
-            map[p.Pid] = new ProcessCpuBaseline(p.CreateTime, p.TotalCpuTime100Ns);
+            map[p.Pid] = new ProcessCpuBaseline(p.CreateTime, p.CycleTime, p.TotalCpuTime100Ns);
         }
         return map;
     }
@@ -634,6 +701,7 @@ internal sealed class SystemProcessSampler
             int nextOffset = Marshal.ReadInt32(entry, OffNextEntryOffset);
             int threadCount = Marshal.ReadInt32(entry, OffNumberOfThreads);
             long wsPrivate = Marshal.ReadInt64(entry, OffWorkingSetPrivateSize);
+            ulong cycleTime = unchecked((ulong)Marshal.ReadInt64(entry, OffCycleTime));
             long createTime = Marshal.ReadInt64(entry, OffCreateTime);
             long userTime = Marshal.ReadInt64(entry, OffUserTime);
             long kernelTime = Marshal.ReadInt64(entry, OffKernelTime);
@@ -649,6 +717,7 @@ internal sealed class SystemProcessSampler
                 Pid: pid,
                 Name: name,
                 CreateTime: createTime,
+                CycleTime: cycleTime,
                 TotalCpuTime100Ns: userTime + kernelTime,
                 WorkingSetPrivateBytes: wsPrivate,
                 ThreadCount: threadCount));

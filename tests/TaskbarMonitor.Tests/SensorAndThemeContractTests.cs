@@ -275,4 +275,92 @@ public sealed class SensorAndThemeContractTests
     {
         Assert.Equal(expected, HardwareFormatter.FormatSessionTraffic(bytes));
     }
+
+    [Fact]
+    public void PdhCpuUtilitySampler_SortsCoresNumericallyAndClampsTurbo()
+    {
+        // PDH 实例名按字典序返回（0,10 排在 0,2 前），且睿频时 Utility 可能超过 100%
+        var total = new Dictionary<string, double>
+        {
+            ["_Total"] = 68.4,
+            ["0,_Total"] = 68.4,
+            ["0,10"] = 114.2,
+            ["0,2"] = 40.0,
+            ["0,0"] = 25.0,
+            ["1,0"] = 50.0
+        };
+
+        var (totalPct, cores) = PdhCpuUtilitySampler.BuildCoreSamples(total);
+
+        Assert.NotNull(totalPct);
+        Assert.Equal(68.4f, totalPct.Value, precision: 2);
+        Assert.Equal(4, cores.Count);
+
+        // 严格按 (Group, CoreIndex) 数值序排列：0,0 -> 0,2 -> 0,10 -> 1,0，睿频 >100% 钳位至 100%
+        Assert.Equal(25f, cores[0].TotalPercent, precision: 2);
+        Assert.Equal(40f, cores[1].TotalPercent, precision: 2);
+        Assert.Equal(100f, cores[2].TotalPercent, precision: 2);
+        Assert.Equal(50f, cores[3].TotalPercent, precision: 2);
+    }
+
+    [Fact]
+    public void SystemProcessSampler_ComputesCpuPercentFromCycleTimeEvenWhenLegacyTickIsZero()
+    {
+        // 复现 Win11 23H2 / 14900K 真实场景：非 Core 0 进程传统 100ns 滴答为 0，仅硬件 CycleTime 真实增长
+        var deltas = new (int Pid, string Name, ulong DeltaCycles, long DeltaTime100Ns)[]
+        {
+            (100, "ffmpeg.exe", 80_000_000, 0),
+            (200, "chrome.exe", 20_000_000, 0)
+        };
+
+        var result = SystemProcessSampler.ComputeProcessCpuPercentages(
+            deltas,
+            idleDeltaCycles: 100_000_000,
+            authoritativeTotalCpuPct: 80.0f,
+            elapsedSeconds: 1.0,
+            logicalCoreCount: 32);
+
+        Assert.Equal(2, result.Count);
+        Assert.Equal(64.0, result[0].Metric, precision: 2); // 80% * (80 / 100)
+        Assert.Equal(16.0, result[1].Metric, precision: 2); // 80% * (20 / 100)
+    }
+
+    [Theory]
+    [InlineData(48, 1.0, 38.0)]   // 1080p 100% 标准 48px 任务栏
+    [InlineData(72, 1.5, 38.0)]   // 2.5K/1080p 150% 标准任务栏
+    [InlineData(84, 1.75, 38.0)]  // 2.8K 175% 标准任务栏
+    [InlineData(96, 2.0, 38.0)]   // 4K 200% 标准任务栏
+    [InlineData(60, 1.5, 32.0)]   // 150% 紧凑 40 DIP 任务栏自动收口防裁切
+    public void TaskbarBarRenderer_ComputeBarHeightDip_AdaptsAcrossScales(int taskbarHeightPx, double scale, double expectedDip)
+    {
+        Assert.Equal(expectedDip, TaskbarBarRenderer.ComputeBarHeightDip(taskbarHeightPx, scale));
+    }
+
+    [Theory]
+    [InlineData(603, 38, 1.0, 603, 38)]
+    [InlineData(603, 38, 1.25, 754, 48)]  // 603*1.25=753.75 -> 向上取整 754 防右边框裁切
+    [InlineData(603, 38, 1.5, 905, 57)]   // 603*1.5=904.5 -> 905
+    [InlineData(603, 38, 1.75, 1056, 67)] // 603*1.75=1055.25 -> 1056, 38*1.75=66.5 -> 67
+    [InlineData(603, 38, 2.0, 1206, 76)]
+    [InlineData(603, 38, 2.25, 1357, 86)]
+    public void TaskbarBarRenderer_ComputeRenderPixelSize_CeilsFractionalDpiCleanly(
+        double widthDip, double heightDip, double scale, int expectedW, int expectedH)
+    {
+        var (w, h) = TaskbarBarRenderer.ComputeRenderPixelSize(widthDip, heightDip, scale);
+        Assert.Equal(expectedW, w);
+        Assert.Equal(expectedH, h);
+    }
+
+    [Theory]
+    [InlineData(1032, 464, 1.0)]  // 1080p @ 100%
+    [InlineData(672, 464, 1.0)]   // 1080p @ 150%
+    [InlineData(569, 464, 1.0)]   // 1080p @ 175%
+    [InlineData(752, 464, 1.0)]   // 2560x1600 @ 200%
+    [InlineData(464, 464, 0.9827)] // 1366x768 @ 150% 极端小工作区平滑缩放不裁切
+    public void DetailPopoverWindow_ComputePopoverFitScale_OnlyScalesWhenCramped(
+        double availHeightDip, double targetHeightDip, double expectedScale)
+    {
+        double actual = DetailPopoverWindow.ComputePopoverFitScale(availHeightDip, targetHeightDip);
+        Assert.Equal(expectedScale, actual, precision: 3);
+    }
 }

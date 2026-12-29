@@ -48,9 +48,13 @@ public partial class DetailPopoverWindow : Window
     private bool _hasShownOnce;
     private DashboardThemeKey? _lastThemeKey;
     private BarSlotHitRegion? _activeSlot;
+    private TaskbarChildHost? _lastHost;
     private double _currentWindowHeightDip = ActiveWindowHeightDip;
+    private double _currentFitScale = 1.0;
+    private uint _lastAppliedDpi;
     private int _lastPosX = int.MinValue;
     private int _lastPosY = int.MinValue;
+    private int _lastPosW = int.MinValue;
     private int _lastPosH = int.MinValue;
     private long _lastActivatedTickMs;
     private long _lastDeactivatedTickMs;
@@ -274,6 +278,37 @@ public partial class DetailPopoverWindow : Window
         }
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        uint dpi = (uint)Math.Max(96, Math.Round(newDpi.PixelsPerInchX));
+        ApplyDpiTextMode(dpi);
+
+        // 跨不同缩放显示器（如 175% 笔记本内屏 <-> 100% 外接屏）触发 WM_DPICHANGED 后，
+        // 立刻按新 DPI 重新锚定尺寸与坐标，避免 Windows 默认建议矩形覆盖我们的定高布局
+        if (IsOpen && _activeSlot is not null && _lastHost is not null)
+        {
+            PositionAboveSlot(_lastHost, _activeSlot, forceReposition: true);
+        }
+    }
+
+    private void ApplyDpiTextMode(uint dpi)
+    {
+        if (dpi == _lastAppliedDpi) return;
+        _lastAppliedDpi = dpi;
+        TextOptions.SetTextFormattingMode(this, dpi <= 108 ? TextFormattingMode.Display : TextFormattingMode.Ideal);
+    }
+
+    /// <summary>
+    /// 计算极端小逻辑屏（如 1366x768 @ 150%）下的等比防裁切缩放系数；主流 1080p/2.5K/2.8K/4K 屏恒返回 1.0 无缩放畸变
+    /// </summary>
+    internal static double ComputePopoverFitScale(double availableWorkHeightDip, double targetWindowHeightDip)
+    {
+        if (availableWorkHeightDip <= 0 || targetWindowHeightDip <= 0) return 1.0;
+        if (availableWorkHeightDip >= targetWindowHeightDip + 8.0) return 1.0;
+        return Math.Clamp((availableWorkHeightDip - 8.0) / targetWindowHeightDip, 0.72, 1.0);
+    }
+
     /// <summary>
     /// 展开或原地切换至目标槽位：已开启状态下不经过 Hide/Show，直接替换三卡片内容并平移至新槽位正上方
     /// </summary>
@@ -283,6 +318,11 @@ public partial class DetailPopoverWindow : Window
         bool slotChanged = !string.Equals(_activeSlot?.SlotKey, targetSlot.SlotKey, StringComparison.OrdinalIgnoreCase);
 
         _activeSlot = targetSlot;
+        _lastHost = host;
+        if (host.CurrentTaskbar is not null)
+        {
+            ApplyDpiTextMode(host.CurrentTaskbar.Dpi);
+        }
         ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
         RenderSection(snapshot, targetSlot);
 
@@ -291,6 +331,7 @@ public partial class DetailPopoverWindow : Window
         {
             _lastPosX = int.MinValue;
             _lastPosY = int.MinValue;
+            _lastPosW = int.MinValue;
             _lastPosH = int.MinValue;
             Show();
             _hasShownOnce = true;
@@ -350,10 +391,25 @@ public partial class DetailPopoverWindow : Window
             return;
         }
 
+        _lastHost = host;
+        if (host.CurrentTaskbar is not null)
+        {
+            ApplyDpiTextMode(host.CurrentTaskbar.Dpi);
+        }
         ApplyTheme(TaskbarTracker.IsSystemTaskbarLightTheme());
         RenderSection(snapshot, _activeSlot);
         UpdateLayout();
         PositionAboveSlot(host, _activeSlot, forceReposition: false);
+    }
+
+    internal void RepositionForDpiChange(TaskbarChildHost host, BarSlotHitRegion? refreshedSlot)
+    {
+        if (!IsOpen) return;
+        _lastHost = host;
+        if (refreshedSlot is not null) _activeSlot = refreshedSlot;
+        if (_activeSlot is null) return;
+        if (host.CurrentTaskbar is not null) ApplyDpiTextMode(host.CurrentTaskbar.Dpi);
+        PositionAboveSlot(host, _activeSlot, forceReposition: true);
     }
 
     private void ApplyFixedShellGeometry(bool isSleepingCompact)
@@ -364,8 +420,27 @@ public partial class DetailPopoverWindow : Window
 
         if (Math.Abs(OuterShell.Height - shellH) > 0.1) OuterShell.Height = shellH;
         if (Math.Abs(OuterShell.Width - ShellWidthDip) > 0.1) OuterShell.Width = ShellWidthDip;
-        if (Math.Abs(Width - WindowWidthDip) > 0.1) Width = WindowWidthDip;
-        if (Math.Abs(Height - winH) > 0.1) Height = winH;
+        ApplyScaledWindowSize();
+    }
+
+    private void ApplyScaledWindowSize()
+    {
+        double scaledW = Math.Ceiling(WindowWidthDip * _currentFitScale);
+        double scaledH = Math.Ceiling(_currentWindowHeightDip * _currentFitScale);
+        if (Math.Abs(Width - scaledW) > 0.1) Width = scaledW;
+        if (Math.Abs(Height - scaledH) > 0.1) Height = scaledH;
+
+        if (Math.Abs(_currentFitScale - 1.0) > 0.005)
+        {
+            if (OuterShell.LayoutTransform is not ScaleTransform st || Math.Abs(st.ScaleX - _currentFitScale) > 0.005)
+            {
+                OuterShell.LayoutTransform = new ScaleTransform(_currentFitScale, _currentFitScale);
+            }
+        }
+        else if (OuterShell.LayoutTransform != Transform.Identity)
+        {
+            OuterShell.LayoutTransform = Transform.Identity;
+        }
     }
 
     private void PositionAboveSlot(TaskbarChildHost host, BarSlotHitRegion slot, bool forceReposition)
@@ -378,8 +453,22 @@ public partial class DetailPopoverWindow : Window
         if (barRect.Width <= 0 || barRect.Height <= 0) return;
 
         double scale = Math.Max(1.0, tb.Scale);
-        int popW = (int)Math.Round(WindowWidthDip * scale);
-        int popH = (int)Math.Round(_currentWindowHeightDip * scale);
+        ApplyDpiTextMode(tb.Dpi);
+
+        // 根据目标屏幕可用工作区高度计算自适应缩放系数（绝大多数屏幕恒为 1.0，极端小逻辑高度屏平滑收缩防顶边裁切）
+        int availPx = tb.MonitorWorkAreaPx.Height > 0
+            ? tb.MonitorWorkAreaPx.Height
+            : Math.Max(1, tb.MonitorRectPx.Height - tb.TaskbarRectPx.Height);
+        double fitScale = ComputePopoverFitScale(availPx / scale, _currentWindowHeightDip);
+        if (Math.Abs(fitScale - _currentFitScale) > 0.005)
+        {
+            _currentFitScale = fitScale;
+            ApplyScaledWindowSize();
+            UpdateLayout();
+        }
+
+        int popW = (int)Math.Ceiling(WindowWidthDip * _currentFitScale * scale);
+        int popH = (int)Math.Ceiling(_currentWindowHeightDip * _currentFitScale * scale);
         int gapPx = (int)Math.Round(6 * scale);
         int edgeMarginPx = (int)Math.Round(6 * scale);
 
@@ -398,13 +487,14 @@ public partial class DetailPopoverWindow : Window
         int maxY = Math.Max(minY, tb.MonitorRectPx.Bottom - popH - edgeMarginPx);
         targetY = Math.Clamp(targetY, minY, maxY);
 
-        if (!forceReposition && Math.Abs(targetX - _lastPosX) <= 1 && Math.Abs(targetY - _lastPosY) <= 1 && _lastPosH == popH)
+        if (!forceReposition && Math.Abs(targetX - _lastPosX) <= 1 && Math.Abs(targetY - _lastPosY) <= 1 && _lastPosW == popW && _lastPosH == popH)
         {
             return;
         }
 
         _lastPosX = targetX;
         _lastPosY = targetY;
+        _lastPosW = popW;
         _lastPosH = popH;
 
         _ = NativeMethods.SetWindowPos(
@@ -612,13 +702,18 @@ public partial class DetailPopoverWindow : Window
         var loads = detail?.PerCoreLoads;
         int coreCount = loads is { Count: > 0 } ? loads.Count : (detail?.LogicalCoreCount ?? Environment.ProcessorCount);
 
-        // 顶行（16 DIP + 5px 间距 = 21 DIP）
-        var legend = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        legend.Children.Add(BuildDotLegend(_palette.CpuColor, "用户", rightMargin: 7));
-        legend.Children.Add(BuildDotLegend(_palette.KernelColor, "内核", rightMargin: 0));
+        // 顶行（16 DIP + 5px 间距 = 21 DIP）：显示线程总数与当前最忙单核峰值
+        float peakCore = 0f;
+        if (loads is { Count: > 0 })
+        {
+            foreach (var c in loads)
+            {
+                if (c.TotalPercent > peakCore) peakCore = c.TotalPercent;
+            }
+        }
         var header = CreateSplitRow(
             CreateText($"每核负载（{coreCount} 线程）", 11, FontWeights.SemiBold, _palette.TextMain, vAlign: VerticalAlignment.Center),
-            legend,
+            CreateText(loads is { Count: > 0 } ? $"单核峰值 {peakCore:0}%" : string.Empty, 9.5, FontWeights.Medium, _palette.TextMuted, vAlign: VerticalAlignment.Center),
             bottomMargin: 5);
         header.Height = 16;
         stack.Children.Add(header);
@@ -1234,42 +1329,24 @@ public partial class DetailPopoverWindow : Window
             Canvas.SetTop(track, 0);
             canvas.Children.Add(track);
 
-            float kernelPct = Math.Clamp(loads[i].KernelPercent, 0f, 100f);
-            float userPct = Math.Clamp(loads[i].UserPercent, 0f, 100f - kernelPct);
-            double kernelH = height * (kernelPct / 100.0);
-            double userH = height * (userPct / 100.0);
-
-            if (kernelH >= 0.8)
+            float totalPct = Math.Clamp(loads[i].TotalPercent, 0f, 100f);
+            double barH = height * (totalPct / 100.0);
+            if (barH >= 0.8)
             {
-                double kh = Math.Max(1.5, kernelH);
-                var kRect = new Border
+                double h = Math.Max(2.0, barH);
+                Brush fill = totalPct >= 90f ? _palette.DangerText
+                    : totalPct >= 75f ? _palette.WarnText
+                    : _palette.CpuColor;
+                var rect = new Border
                 {
                     Width = barW,
-                    Height = kh,
-                    CornerRadius = new CornerRadius(userH >= 0.8 ? 0 : radius, userH >= 0.8 ? 0 : radius, radius, radius),
-                    Background = _palette.KernelColor
+                    Height = h,
+                    CornerRadius = new CornerRadius(radius),
+                    Background = fill
                 };
-                Canvas.SetLeft(kRect, x);
-                Canvas.SetTop(kRect, height - kh);
-                canvas.Children.Add(kRect);
-            }
-
-            if (userH >= 0.8)
-            {
-                double uh = Math.Max(1.5, userH);
-                double bottomOffset = kernelH >= 0.8 ? Math.Max(1.5, kernelH) : 0;
-                double topY = Math.Max(0, height - bottomOffset - uh);
-                double actualUh = Math.Max(1.0, height - bottomOffset - topY);
-                var uRect = new Border
-                {
-                    Width = barW,
-                    Height = actualUh,
-                    CornerRadius = new CornerRadius(radius, radius, bottomOffset > 0 ? 0 : radius, bottomOffset > 0 ? 0 : radius),
-                    Background = _palette.CpuColor
-                };
-                Canvas.SetLeft(uRect, x);
-                Canvas.SetTop(uRect, topY);
-                canvas.Children.Add(uRect);
+                Canvas.SetLeft(rect, x);
+                Canvas.SetTop(rect, height - h);
+                canvas.Children.Add(rect);
             }
         }
 
