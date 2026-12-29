@@ -35,4 +35,4 @@
 | :--- | :--- |
 | [scripts/publish.ps1](../../scripts/publish.ps1) | 运行全量单元测试并将 `win-x64` Release 发布到 `publish\`，同步复制新机依赖脚本并生成 `dist\TaskbarMonitor-v<版本>-win-x64-<flavor>.zip`。支持 `-SelfContained`、`-SkipTests`、`-OutputDir`。 |
 | [scripts/generate-icon.ps1](../../scripts/generate-icon.ps1) | 使用 WPF 矢量渲染引擎按 [logo.svg](../../assets/logo.svg) 的 64×64 坐标系生成 8 尺寸高清 PNG-in-ICO（[app.ico](../../assets/app.ico)）。 |
-| [scripts/install-deps.cmd](../../scripts/install-deps.cmd) | 新机运行依赖一键安装批处理，调用 `winget` 安装 PawnIO 驱动与 `.NET 10 Desktop Runtime (x64)`，由 `publish.ps1` 自动打包进便携目录。 |
+| [scripts/install-deps.cmd](../../scripts/install-deps.cmd) | 纯 ASCII 新机运行依赖一键安装批处理，自动检测并按本地离线包、`winget`、官方签名下载三级方式安装 PawnIO 驱动与 `.NET 10 Desktop Runtime (x64)`，由 `publish.ps1` 自动打包进便携目录。 |

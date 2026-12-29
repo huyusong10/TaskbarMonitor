@@ -52,10 +52,10 @@ if ($LASTEXITCODE -ne 0) {
 $totalBytes = (Get-ChildItem -Path $OutputDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 $totalMb = [Math]::Round($totalBytes / 1MB, 2)
 
-# 复制新机依赖安装脚本到便携目录，方便迁移到其他电脑时一键补齐 PawnIO 与运行库
+# 复制新机依赖安装脚本到便携目录（保持纯 ASCII 文件名，避免不同系统编码下乱码）
 $depsScript = Join-Path $PSScriptRoot "install-deps.cmd"
 if (Test-Path $depsScript) {
-    Copy-Item -Path $depsScript -Destination (Join-Path $OutputDir "首次使用-安装依赖.cmd") -Force
+    Copy-Item -Path $depsScript -Destination (Join-Path $OutputDir "install-deps.cmd") -Force
 }
 
 # 生成便携版 zip 包输出到 dist\ 目录

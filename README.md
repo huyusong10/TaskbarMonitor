@@ -12,7 +12,7 @@ TaskbarMonitor 是面向 Windows 11 办公场景的任务栏硬件监控常驻�
 winget install -e --id namazso.PawnIO
 ```
 
-未安装 PawnIO 时程序仍可正常启动，仅 CPU 温度与功耗降级为 `--`，CPU 频率、负载、内存、物理显卡与网速继续实时采集。新机可直接双击便携包内的 `首次使用-安装依赖.cmd` 一次补齐运行库与驱动。
+未安装 PawnIO 时程序仍可正常启动，仅 CPU 温度与功耗降级为 `--`，CPU 频率、负载、内存、物理显卡与网速继续实时采集。新机可直接双击便携包内的 `install-deps.cmd` 一次补齐运行库与驱动。
 
 直接运行便携程序 `TaskbarMonitor.exe`，不驻留系统托盘图标：
 
