@@ -93,4 +93,37 @@ public sealed class HardwareFormatterTests
         Assert.Equal(DeviceAccentKind.IntelGpu, HardwareFormatter.GetAccentKind(arcGpu));
         Assert.Equal(DeviceAccentKind.DiscreteGpu, HardwareFormatter.GetAccentKind(nvGpu));
     }
+
+    [Theory]
+    [InlineData(0L, "0.0")]
+    [InlineData(26_414_048_870L, "24.6")]
+    [InlineData(109_521_666_048L, "102")]
+    public void FormatGigabytesCompactValue_SwitchesPrecisionAt100Gb(long bytes, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatGigabytesCompactValue(bytes));
+    }
+
+    [Theory]
+    [InlineData(0.0, "0", "K/s")]
+    [InlineData(400.0, "0", "K/s")]
+    [InlineData(850 * 1024.0, "850", "K/s")]
+    [InlineData(12.4 * 1024.0 * 1024.0, "12.4", "M/s")]
+    [InlineData(125.0 * 1024.0 * 1024.0, "125", "M/s")]
+    [InlineData(1.25 * 1024.0 * 1024.0 * 1024.0, "1.3", "G/s")]
+    public void FormatNetworkSpeedParts_ScalesCleanly(double bps, string expectedVal, string expectedUnit)
+    {
+        var (val, unit) = HardwareFormatter.FormatNetworkSpeedParts(bps);
+        Assert.Equal(expectedVal, val);
+        Assert.Equal(expectedUnit, unit);
+    }
+
+    [Theory]
+    [InlineData(null, "计算中")]
+    [InlineData(0, "计算中")]
+    [InlineData(2700, "45 分钟")]
+    [InlineData(15600, "4 小时 20 分")]
+    public void FormatRemainingTime_FormatsHoursAndMinutes(int? seconds, string expected)
+    {
+        Assert.Equal(expected, HardwareFormatter.FormatRemainingTime(seconds));
+    }
 }

@@ -4,9 +4,8 @@ using Microsoft.Win32;
 namespace TaskbarMonitor.Taskbar;
 
 /// <summary>
-/// 追踪 Windows 11 任务栏位置、DPI、深浅色主题、全屏遮挡状态与 Z-order。
-/// 关键机制：除监听前台切换外，专门针对 explorer.exe 订阅 EVENT_OBJECT_SHOW..REORDER，
-/// 当鼠标悬浮任务栏图标弹出预览缩略图并抬升 Shell_TrayWnd 时，毫秒级将常驻条夹回“预览窗下方、任务栏正上方”。
+/// 追踪 Windows 11 任务栏位置、右侧托盘区边界（TrayNotifyWnd）、DPI、深浅色主题、全屏遮挡与 Z-order。
+/// 针对 explorer.exe 订阅 EVENT_OBJECT_SHOW..REORDER，鼠标悬浮任务栏图标弹缩略图时毫秒级保持常驻条在任务栏正上方。
 /// </summary>
 internal sealed class TaskbarTracker : IDisposable
 {
@@ -17,6 +16,7 @@ internal sealed class TaskbarTracker : IDisposable
         IntPtr TaskbarHandle,
         NativeMethods.RECT MonitorRectPx,
         NativeMethods.RECT TaskbarRectPx,
+        int? TrayAreaLeftPx,
         uint Dpi,
         bool IsAutoHideCollapsed)
     {
@@ -37,7 +37,6 @@ internal sealed class TaskbarTracker : IDisposable
     {
         if (_foregroundHook == IntPtr.Zero)
         {
-            // 保持委托字段引用防止被 GC 回收导致原生回调崩溃
             _foregroundCallback = OnForegroundEvent;
             _foregroundHook = NativeMethods.SetWinEventHook(
                 NativeMethods.EVENT_SYSTEM_FOREGROUND,
@@ -55,9 +54,6 @@ internal sealed class TaskbarTracker : IDisposable
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
     }
 
-    /// <summary>
-    /// 绑定或重绑 explorer.exe 窗口显示/重排事件钩子（Explorer 重启后 PID 会变，需自动重挂）
-    /// </summary>
     public void EnsureExplorerHookAttached()
     {
         IntPtr primaryTaskbar = NativeMethods.FindWindow("Shell_TrayWnd", null);
@@ -108,7 +104,6 @@ internal sealed class TaskbarTracker : IDisposable
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        // 只关注顶层窗口显示、隐藏或 Z-order 重排（例如 TaskListThumbnailWnd 悬浮预览弹窗出现/消失）
         if (idObject != NativeMethods.OBJID_WINDOW || hwnd == IntPtr.Zero) return;
         TaskbarZOrderPossiblyChanged?.Invoke();
     }
@@ -179,6 +174,7 @@ internal sealed class TaskbarTracker : IDisposable
         }
 
         uint dpi = NativeMethods.GetMonitorDpi(hMon);
+        int? trayLeftPx = FindTrayAreaLeftPx(taskbarHwnd, tbRect, isPrimary);
 
         int visibleTop = Math.Max(tbRect.Top, monInfo.rcMonitor.Top);
         int visibleBottom = Math.Min(tbRect.Bottom, monInfo.rcMonitor.Bottom);
@@ -191,8 +187,41 @@ internal sealed class TaskbarTracker : IDisposable
             TaskbarHandle: taskbarHwnd,
             MonitorRectPx: monInfo.rcMonitor,
             TaskbarRectPx: tbRect,
+            TrayAreaLeftPx: trayLeftPx,
             Dpi: dpi,
             IsAutoHideCollapsed: collapsed);
+    }
+
+    /// <summary>
+    /// 读取系统托盘区左边缘物理坐标，供“靠右（托盘左侧）”停靠模式精准锚定且永不遮挡托盘与时钟
+    /// </summary>
+    private static int? FindTrayAreaLeftPx(IntPtr taskbarHwnd, NativeMethods.RECT tbRect, bool isPrimary)
+    {
+        if (isPrimary)
+        {
+            IntPtr trayWnd = NativeMethods.FindWindowEx(taskbarHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
+            if (trayWnd != IntPtr.Zero && NativeMethods.GetWindowRect(trayWnd, out var trayRect))
+            {
+                if (trayRect.Width > 20 && trayRect.Left > tbRect.Left && trayRect.Left < tbRect.Right)
+                {
+                    return trayRect.Left;
+                }
+            }
+        }
+        else
+        {
+            // 副屏任务栏优先查时钟区，找不到时由调用方按 DPI 预留右侧时钟宽度
+            IntPtr clockWnd = NativeMethods.FindWindowEx(taskbarHwnd, IntPtr.Zero, "ClockButton", null);
+            if (clockWnd != IntPtr.Zero && NativeMethods.GetWindowRect(clockWnd, out var clockRect))
+            {
+                if (clockRect.Width > 20 && clockRect.Left > tbRect.Left && clockRect.Left < tbRect.Right)
+                {
+                    return clockRect.Left;
+                }
+            }
+        }
+
+        return null;
     }
 
     public static bool IsTaskbarAutoHideEnabled()
@@ -223,10 +252,10 @@ internal sealed class TaskbarTracker : IDisposable
         return false;
     }
 
-    public static bool IsFullscreenAppActiveOnMonitor(MonitorTaskbarInfo target, IntPtr selfHwnd)
+    public static bool IsFullscreenAppActiveOnMonitor(MonitorTaskbarInfo target, IntPtr selfHwnd, IntPtr popoverHwnd)
     {
         IntPtr fg = NativeMethods.GetForegroundWindow();
-        if (fg == IntPtr.Zero || fg == selfHwnd || !NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
+        if (fg == IntPtr.Zero || fg == selfHwnd || fg == popoverHwnd || !NativeMethods.IsWindowVisible(fg) || NativeMethods.IsIconic(fg))
         {
             return false;
         }
@@ -269,16 +298,11 @@ internal sealed class TaskbarTracker : IDisposable
         return false;
     }
 
-    /// <summary>
-    /// 将常驻条精准维持在任务栏正上方（同时位于缩略图预览窗、开始菜单等系统浮层下方）。
-    /// 仅当检测到任务栏已跑到本窗口前面时才调整 Z-order，避免平时无谓重排。
-    /// </summary>
     public static void EnsureAboveTaskbar(IntPtr overlayHwnd, IntPtr taskbarHwnd)
     {
         if (overlayHwnd == IntPtr.Zero || taskbarHwnd == IntPtr.Zero) return;
         if (!IsWindowAbove(taskbarHwnd, overlayHwnd)) return;
 
-        // 先尝试插到“紧贴任务栏正上方”的位置（即任务栏前驱窗口的正后方），不遮挡预览窗与开始菜单
         IntPtr prevOfTaskbar = NativeMethods.GetWindow(taskbarHwnd, NativeMethods.GW_HWNDPREV);
         IntPtr insertAfter = (prevOfTaskbar != IntPtr.Zero && prevOfTaskbar != overlayHwnd)
             ? prevOfTaskbar
@@ -290,7 +314,6 @@ internal sealed class TaskbarTracker : IDisposable
             0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
 
-        // 若因跨 Z-order band 导致定向插入未越过任务栏，则回退 HWND_TOPMOST 兜底确保不消失
         if (IsWindowAbove(taskbarHwnd, overlayHwnd))
         {
             NativeMethods.SetWindowPos(

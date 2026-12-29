@@ -8,6 +8,7 @@ namespace TaskbarMonitor.Sensors;
 /// <summary>
 /// NVIDIA 独显采集器：每次采样前先通过 Windows 设备电源状态检查是否处于 D3 休眠，
 /// 若休眠则跳过 NVML 调用，避免唤醒笔记本 Optimus 独显（如 125H + RTX 4050）。
+/// 扩展详情（显存、功耗上限、风扇、编解码引擎）仅在详情面板展开时按需读取。
 /// </summary>
 public sealed class NvidiaGpuProvider : IDisposable
 {
@@ -26,10 +27,6 @@ public sealed class NvidiaGpuProvider : IDisposable
 
     public string StatusNote { get; private set; } = "未初始化";
 
-    /// <summary>
-    /// 延迟初始化 NVML：仅当存在非休眠的 NVIDIA 显卡时建立句柄，
-    /// 防止程序启动瞬间在笔记本电池模式下意外唤醒 D3 独显。
-    /// </summary>
     public void EnsureInitialized(IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters)
     {
         if (_initialized) return;
@@ -41,7 +38,6 @@ public sealed class NvidiaGpuProvider : IDisposable
             return;
         }
 
-        // 若所有 NVIDIA 显卡当前均处于 D3 休眠，先用 PnP 信息占位，待其自行唤醒后再初始化 NVML
         if (nvAdapters.All(a => a.IsSleeping))
         {
             if (_entries.Count == 0)
@@ -133,7 +129,9 @@ public sealed class NvidiaGpuProvider : IDisposable
         }
     }
 
-    public List<DeviceMetrics> Sample(IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters)
+    public List<DeviceMetrics> Sample(
+        IReadOnlyList<DevicePowerMonitor.DisplayAdapterPowerInfo> adapters,
+        bool includeDetails = false)
     {
         EnsureInitialized(adapters);
         var results = new List<DeviceMetrics>(_entries.Count);
@@ -193,6 +191,8 @@ public sealed class NvidiaGpuProvider : IDisposable
                 load = util.Gpu;
             }
 
+            GpuDetailInfo? detail = includeDetails ? SampleDetail(entry.Handle) : null;
+
             results.Add(new DeviceMetrics(
                 entry.Id,
                 entry.ShortName,
@@ -203,10 +203,63 @@ public sealed class NvidiaGpuProvider : IDisposable
                 ClockMHz: clock,
                 LoadPercent: load,
                 IsSleeping: false,
-                SourceNote: "NVML"));
+                SourceNote: "NVML",
+                GpuDetail: detail));
         }
 
         return results;
+    }
+
+    private static GpuDetailInfo SampleDetail(IntPtr handle)
+    {
+        long? vramUsed = null;
+        long? vramTotal = null;
+        if (NvmlNative.DeviceGetMemoryInfo(handle, out var mem) == NvmlNative.NVML_SUCCESS)
+        {
+            vramUsed = (long)mem.Used;
+            vramTotal = (long)mem.Total;
+        }
+
+        float? memClock = null;
+        if (NvmlNative.DeviceGetClockInfo(handle, NvmlNative.NVML_CLOCK_MEM, out uint mClk) == NvmlNative.NVML_SUCCESS)
+        {
+            memClock = mClk;
+        }
+
+        float? powerLimit = null;
+        if (NvmlNative.DeviceGetPowerManagementLimit(handle, out uint limMw) == NvmlNative.NVML_SUCCESS)
+        {
+            powerLimit = limMw / 1000f;
+        }
+
+        int? fan = null;
+        if (NvmlNative.DeviceGetFanSpeed(handle, out uint fanPct) == NvmlNative.NVML_SUCCESS)
+        {
+            fan = (int)fanPct;
+        }
+
+        float? enc = null;
+        if (NvmlNative.DeviceGetEncoderUtilization(handle, out uint encPct, out _) == NvmlNative.NVML_SUCCESS)
+        {
+            enc = encPct;
+        }
+
+        float? dec = null;
+        if (NvmlNative.DeviceGetDecoderUtilization(handle, out uint decPct, out _) == NvmlNative.NVML_SUCCESS)
+        {
+            dec = decPct;
+        }
+
+        return new GpuDetailInfo(
+            VramUsedBytes: vramUsed,
+            VramTotalBytes: vramTotal,
+            MemoryClockMHz: memClock,
+            PowerLimitW: powerLimit,
+            FanSpeedPercent: fan,
+            VideoEncodePercent: enc,
+            VideoDecodePercent: dec,
+            D3d3dPercent: null,
+            D3dVideoProcessPercent: null);
     }
 
     public void Dispose()

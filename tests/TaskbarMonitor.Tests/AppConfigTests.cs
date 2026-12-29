@@ -21,6 +21,9 @@ public sealed class AppConfigTests : IDisposable
         var original = new AppConfig
         {
             ShowCpu = false,
+            ShowRam = false,
+            ShowNet = false,
+            DockAlignment = TaskbarDockAlignment.Right,
             RefreshIntervalMs = 2000,
             HighTempThresholdC = 85,
             HideOnFullscreen = false,
@@ -34,6 +37,9 @@ public sealed class AppConfigTests : IDisposable
         var loaded = AppConfig.Load(path);
 
         Assert.False(loaded.ShowCpu);
+        Assert.False(loaded.ShowRam);
+        Assert.False(loaded.ShowNet);
+        Assert.Equal(TaskbarDockAlignment.Right, loaded.DockAlignment);
         Assert.Equal(2000, loaded.RefreshIntervalMs);
         Assert.Equal(85, loaded.HighTempThresholdC);
         Assert.False(loaded.HideOnFullscreen);

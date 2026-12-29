@@ -14,18 +14,21 @@ public enum TemperatureAlertLevel
 public enum DeviceAccentKind
 {
     Cpu,
+    Memory,
     IntelGpu,
-    DiscreteGpu
+    DiscreteGpu,
+    Network
 }
 
 /// <summary>
-/// 硬件标签压缩、品牌色分类与四项指标格式化的单一真相源，独立于 UI 层便于单元测试与口径统一
+/// 硬件标签压缩、品牌色分类与全套指标格式化的单一真相源，独立于 UI 层便于单元测试与口径统一
 /// </summary>
 public static partial class HardwareFormatter
 {
-    /// <summary>
-    /// 按硬件类别分配视觉主题色（CPU 蓝、Intel 核显青蓝、独显翠绿）
-    /// </summary>
+    private const double BytesPerKb = 1024.0;
+    private const double BytesPerMb = 1024.0 * 1024.0;
+    private const double BytesPerGb = 1024.0 * 1024.0 * 1024.0;
+
     public static DeviceAccentKind GetAccentKind(DeviceMetrics metrics)
     {
         if (!metrics.IsGpu) return DeviceAccentKind.Cpu;
@@ -41,9 +44,6 @@ public static partial class HardwareFormatter
         return DeviceAccentKind.DiscreteGpu;
     }
 
-    /// <summary>
-    /// 将冗长的显卡全名压缩为适配 Win11 48px 任务栏的短标签（4 到 8 字符）
-    /// </summary>
     public static string ShortenGpuName(string? fullName)
     {
         if (string.IsNullOrWhiteSpace(fullName)) return "GPU";
@@ -132,7 +132,6 @@ public static partial class HardwareFormatter
         }
 
         float p = MathF.Max(0f, powerW.Value);
-        // 10W 以下保留 1 位小数（如待机核显 4.2W），10W 及以上取整避免字符过宽
         return p is >= 0.05f and < 9.95f
             ? string.Create(CultureInfo.InvariantCulture, $"{p:0.0}")
             : string.Create(CultureInfo.InvariantCulture, $"{MathF.Round(p):0}");
@@ -142,7 +141,6 @@ public static partial class HardwareFormatter
 
     public static string FormatClockValue(float? clockMHz)
     {
-        // 低于 10 MHz 通常属于休眠或无效读数
         if (!clockMHz.HasValue || float.IsNaN(clockMHz.Value) || clockMHz.Value <= 10f)
         {
             return "--";
@@ -166,6 +164,81 @@ public static partial class HardwareFormatter
     }
 
     public static string FormatLoad(float? loadPercent) => FormatLoadValue(loadPercent) + "%";
+
+    /// <summary>
+    /// 紧凑格式化内存容量为 GB 数值（常驻条使用：100GB 以下保留 1 位小数，以上取整防溢宽）
+    /// </summary>
+    public static string FormatGigabytesCompactValue(long bytes)
+    {
+        if (bytes <= 0) return "0.0";
+        double gb = bytes / BytesPerGb;
+        return gb >= 99.95
+            ? string.Create(CultureInfo.InvariantCulture, $"{Math.Round(gb):0}")
+            : string.Create(CultureInfo.InvariantCulture, $"{gb:0.0}");
+    }
+
+    /// <summary>
+    /// 详情面板用字节容量格式化（如 24.6 GB、680 MB）
+    /// </summary>
+    public static string FormatBytesReadable(long bytes)
+    {
+        if (bytes <= 0) return "0 MB";
+        if (bytes >= BytesPerGb)
+        {
+            return string.Create(CultureInfo.InvariantCulture, $"{bytes / BytesPerGb:0.0} GB");
+        }
+        return string.Create(CultureInfo.InvariantCulture, $"{bytes / BytesPerMb:0} MB");
+    }
+
+    /// <summary>
+    /// 紧凑格式化实时网速，拆分数值与单位（K/s、M/s、G/s），保证 78 DIP 槽位内永不抖动
+    /// </summary>
+    public static (string Value, string Unit) FormatNetworkSpeedParts(double bytesPerSec)
+    {
+        if (double.IsNaN(bytesPerSec) || double.IsInfinity(bytesPerSec) || bytesPerSec <= 0)
+        {
+            return ("0", "K/s");
+        }
+
+        if (bytesPerSec >= BytesPerGb)
+        {
+            double g = bytesPerSec / BytesPerGb;
+            return (string.Create(CultureInfo.InvariantCulture, $"{g:0.0}"), "G/s");
+        }
+
+        if (bytesPerSec >= BytesPerMb)
+        {
+            double m = bytesPerSec / BytesPerMb;
+            string val = m >= 99.95
+                ? string.Create(CultureInfo.InvariantCulture, $"{Math.Round(m):0}")
+                : string.Create(CultureInfo.InvariantCulture, $"{m:0.0}");
+            return (val, "M/s");
+        }
+
+        double k = bytesPerSec / BytesPerKb;
+        if (k < 1.0)
+        {
+            // 小于 1 KB/s 的极低背景心跳统一归零显示 0 K/s，避免 0.1/0.2 频繁干扰视线
+            return k >= 0.5 ? ("1", "K/s") : ("0", "K/s");
+        }
+
+        return (string.Create(CultureInfo.InvariantCulture, $"{Math.Round(k):0}"), "K/s");
+    }
+
+    public static string FormatNetworkSpeed(double bytesPerSec)
+    {
+        var (v, u) = FormatNetworkSpeedParts(bytesPerSec);
+        return $"{v} {u}";
+    }
+
+    public static string FormatRemainingTime(int? seconds)
+    {
+        if (!seconds.HasValue || seconds.Value <= 0) return "计算中";
+        int mins = seconds.Value / 60;
+        int hours = mins / 60;
+        int remMins = mins % 60;
+        return hours > 0 ? $"{hours} 小时 {remMins} 分" : $"{remMins} 分钟";
+    }
 
     [GeneratedRegex(@"(?:RTX|GTX)\s*(\d{3,4})\s*(Ti\s*SUPER|Ti|SUPER)?", RegexOptions.IgnoreCase)]
     private static partial Regex NvidiaRegex();

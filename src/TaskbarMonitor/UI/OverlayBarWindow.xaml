@@ -15,22 +15,30 @@
         TextOptions.TextFormattingMode="Display"
         TextOptions.TextRenderingMode="ClearType">
 
-    <!-- 样式 4：精密双色标牌槽（高度 38 DIP 居中嵌于 48 DIP 任务栏，带柔和玻璃渐变与 1px 轮廓边） -->
+    <!-- Win11 通透玻璃过渡外槽（32% 浅透柔白 / 8% 烟熏深透，带顶边 1px 微高光与自然悬停提亮） -->
     <Border x:Name="DockBorder"
             Height="38"
             Margin="0,5,0,5"
-            Padding="8,2,8,2"
             CornerRadius="6"
             BorderThickness="1"
             VerticalAlignment="Center"
+            ClipToBounds="True"
             MouseEnter="DockBorder_MouseEnter"
             MouseLeave="DockBorder_MouseLeave"
             MouseLeftButtonDown="DockBorder_MouseLeftButtonDown"
             MouseLeftButtonUp="DockBorder_MouseLeftButtonUp"
             MouseMove="DockBorder_MouseMove"
             MouseRightButtonUp="DockBorder_MouseRightButtonUp">
-        <StackPanel x:Name="DevicesPanel"
-                    Orientation="Horizontal"
-                    VerticalAlignment="Center" />
+        <Grid>
+            <!-- 顶边 1px 柔光过渡线，贴近 Win11 Fluent 原生控件高光质感 -->
+            <Border x:Name="TopHighlightLine"
+                    Height="1"
+                    VerticalAlignment="Top"
+                    IsHitTestVisible="False" />
+            <StackPanel x:Name="DevicesPanel"
+                        Margin="7,2,7,2"
+                        Orientation="Horizontal"
+                        VerticalAlignment="Center" />
+        </Grid>
     </Border>
 </Window>

@@ -1,8 +1,16 @@
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using TaskbarMonitor.Infrastructure;
 
 namespace TaskbarMonitor.Models;
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum TaskbarDockAlignment
+{
+    Left,
+    Right
+}
 
 /// <summary>
 /// 应用程序持久化配置，默认保存在 %LocalAppData%\TaskbarMonitor\config.json
@@ -13,13 +21,21 @@ public sealed class AppConfig
     public const int MaxRefreshIntervalMs = 10000;
     public const int MinTempThresholdC = 50;
     public const int MaxTempThresholdC = 110;
+    public const double DefaultDockMarginDip = 8;
 
     public bool ShowCpu { get; set; } = true;
+    public bool ShowRam { get; set; } = true;
+    public bool ShowNet { get; set; } = true;
 
     /// <summary>
     /// 按 GPU 稳定标识记录用户隐藏的显卡；默认检测到的物理 GPU 全部显示
     /// </summary>
     public HashSet<string> HiddenGpuIds { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 任务栏停靠位置：Left（任务栏左下角）或 Right（系统托盘区左侧）
+    /// </summary>
+    public TaskbarDockAlignment DockAlignment { get; set; } = TaskbarDockAlignment.Left;
 
     /// <summary>
     /// 采样刷新间隔（毫秒），默认 1000ms，避免高频轮询阻止 CPU 进入节能状态
@@ -42,9 +58,10 @@ public sealed class AppConfig
     public string? TargetMonitorDeviceName { get; set; }
 
     /// <summary>
-    /// 相对任务栏左下角的水平偏移量（逻辑像素 DIP）
+    /// 相对锚点边缘的水平间距（逻辑像素 DIP）：
+    /// Left 模式下为距任务栏左边缘距离；Right 模式下为距托盘左边缘距离
     /// </summary>
-    public double HorizontalOffsetDip { get; set; } = 8;
+    public double HorizontalOffsetDip { get; set; } = DefaultDockMarginDip;
 
     /// <summary>
     /// 锁定位置防止误拖拽
@@ -95,7 +112,12 @@ public sealed class AppConfig
             : HighTempThresholdC;
         if (double.IsNaN(HorizontalOffsetDip) || double.IsInfinity(HorizontalOffsetDip) || HorizontalOffsetDip < 0)
         {
-            HorizontalOffsetDip = 8;
+            HorizontalOffsetDip = DefaultDockMarginDip;
+        }
+
+        if (!Enum.IsDefined(DockAlignment))
+        {
+            DockAlignment = TaskbarDockAlignment.Left;
         }
 
         HiddenGpuIds = HiddenGpuIds is null
@@ -115,7 +137,6 @@ public sealed class AppConfig
                 Directory.CreateDirectory(dir);
             }
 
-            // 先写临时文件再原子替换，防止异常断电导致配置截断损坏
             string tempPath = path + ".tmp";
             string json = JsonSerializer.Serialize(this, JsonOptions);
             File.WriteAllText(tempPath, json);

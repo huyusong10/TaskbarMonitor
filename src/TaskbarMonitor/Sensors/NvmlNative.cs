@@ -13,6 +13,7 @@ internal static class NvmlNative
     public const int NVML_TEMPERATURE_GPU = 0;
     public const int NVML_CLOCK_GRAPHICS = 0;
     public const int NVML_CLOCK_SM = 1;
+    public const int NVML_CLOCK_MEM = 2;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct NvmlUtilization
@@ -21,7 +22,14 @@ internal static class NvmlNative
         public uint Memory;
     }
 
-    // 对应 nvml.h 中的 nvmlPciInfo_t（用于 nvmlDeviceGetPciInfo_v3）
+    [StructLayout(LayoutKind.Sequential)]
+    public struct NvmlMemory
+    {
+        public ulong Total;
+        public ulong Free;
+        public ulong Used;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
     public struct NvmlPciInfo
     {
@@ -60,9 +68,24 @@ internal static class NvmlNative
     [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetPowerUsage")]
     public static extern int DeviceGetPowerUsage(IntPtr device, out uint powerMilliwatts);
 
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetPowerManagementLimit")]
+    public static extern int DeviceGetPowerManagementLimit(IntPtr device, out uint limitMilliwatts);
+
     [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetClockInfo")]
     public static extern int DeviceGetClockInfo(IntPtr device, int clockType, out uint clockMHz);
 
     [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetUtilizationRates")]
     public static extern int DeviceGetUtilizationRates(IntPtr device, out NvmlUtilization utilization);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetMemoryInfo")]
+    public static extern int DeviceGetMemoryInfo(IntPtr device, out NvmlMemory memory);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetFanSpeed")]
+    public static extern int DeviceGetFanSpeed(IntPtr device, out uint speedPercent);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetEncoderUtilization")]
+    public static extern int DeviceGetEncoderUtilization(IntPtr device, out uint utilization, out uint samplingPeriodUs);
+
+    [DllImport(NvmlDll, CallingConvention = CallingConvention.Cdecl, EntryPoint = "nvmlDeviceGetDecoderUtilization")]
+    public static extern int DeviceGetDecoderUtilization(IntPtr device, out uint utilization, out uint samplingPeriodUs);
 }
